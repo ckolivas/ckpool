@@ -1478,6 +1478,7 @@ static txntable_t *wb_merkle_bin_txns(sdata_t *sdata, workbase_t *wb,
 	int i, j, binleft, binlen;
 	txntable_t *txns = NULL;
 	yyjson_val *arr_val;
+	yyjson_arr_iter tx_iter;
 	yyjson_mut_val *arr;
 	uchar *hashbin;
 
@@ -1500,8 +1501,9 @@ static txntable_t *wb_merkle_bin_txns(sdata_t *sdata, workbase_t *wb,
 		int len = 1, ofs = 0;
 		const char *txn;
 
+		yyjson_arr_iter_init(txn_array, &tx_iter);
 		for (i = 0; i < wb->txns; i++) {
-			arr_val = yyjson_arr_get(txn_array, i);
+			arr_val = yyjson_arr_iter_next(&tx_iter);
 			txn = yyjson_get_str(yyjson_obj_get(arr_val, "data"));
 			if (!txn) {
 				LOGWARNING("Failed to find transaction data in wb_merkle_bin_txns");
@@ -1514,11 +1516,12 @@ static txntable_t *wb_merkle_bin_txns(sdata_t *sdata, workbase_t *wb,
 		wb->txn_hashes = ckzalloc(wb->txns * 65 + 1);
 		memset(wb->txn_hashes, 0x20, wb->txns * 65); // Spaces
 
+		yyjson_arr_iter_init(txn_array, &tx_iter);
 		for (i = 0; i < wb->txns; i++) {
 			const char *txid, *hash;
 			char binswap[32];
 
-			arr_val = yyjson_arr_get(txn_array, i);
+			arr_val = yyjson_arr_iter_next(&tx_iter);
 
 			// Post-segwit, txid returns the tx hash without witness data
 			txid = yyjson_get_str(yyjson_obj_get(arr_val, "txid"));
@@ -1601,6 +1604,7 @@ static void gbt_witness_data(workbase_t *wb, yyjson_val *txn_array)
 	int i, binlen, txncount = yyjson_arr_size(txn_array);
 	const char* hash;
 	yyjson_val *arr_val;
+	yyjson_arr_iter tx_iter;
 	uchar *hashbin;
 
 	/* Guard against a corrupt transaction count that would overflow the
@@ -1613,10 +1617,11 @@ static void gbt_witness_data(workbase_t *wb, yyjson_val *txn_array)
 	hashbin = alloca(binlen + 32);
 	memset(hashbin, 0, 32);
 
+	yyjson_arr_iter_init(txn_array, &tx_iter);
 	for (i = 0; i < txncount; i++) {
 		char binswap[32];
 
-		arr_val = yyjson_arr_get(txn_array, i);
+		arr_val = yyjson_arr_iter_next(&tx_iter);
 		hash = yyjson_get_str(yyjson_obj_get(arr_val, "hash"));
 		if (unlikely(!hash)) {
 			LOGERR("Hash missing for transaction");
