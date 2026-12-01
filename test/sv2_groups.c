@@ -105,6 +105,7 @@ void connector_sv2_send_plain(int64_t client_id, uint8_t *plain, size_t plainlen
 }
 
 static bool drop_during_open, fail_open;
+static int64_t last_instance;
 static bool identity_resolved = true;
 /* Queued work is only run when a test asks for it */
 static struct {
@@ -153,7 +154,9 @@ bool stratifier_sv2_open_session(int64_t __maybe_unused connector_id,
 	session_open_calls++;
 	if (fail_open)
 		return false;
-	*out_instance_id = ++sessions;
+	/* Never reused, unlike the number of sessions */
+	*out_instance_id = ++last_instance;
+	sessions++;
 	if (drop_during_open)
 		sv2_strat_drop_client(connector_id);
 	return true;
@@ -407,11 +410,44 @@ static void check_custom_validation(void)
 	custom_test = false;
 }
 
+/* Every index has exactly the open channels it should, and no others */
+static void check_indexes(void)
+{
+	unsigned int instances = 0, batches = 0, listed = 0, batched = 0;
+	struct sv2_channel *ch, *tmp, *found;
+	struct sv2_client *c, *ctmp;
+
+	HASH_ITER(hh, sv2_channels, ch, tmp) {
+		HASH_FIND(inst_hh, sv2_instances, &ch->instance_id, sizeof(ch->instance_id), found);
+		require(found == (ch->instance_id ? ch : NULL), "found by instance");
+		require(ch->source && !ch->batch_prev == !ch->batch_count,
+			"listed only while it has a batch");
+		instances += !!ch->instance_id;
+		batches += !!ch->batch_count;
+	}
+	HASH_ITER(hh, sv2_clients, c, ctmp) {
+		DL_FOREACH2(c->open_channels, ch, client_next) {
+			require(ch->client_id == c->client_id, "listed by its own client");
+			HASH_FIND(hh, sv2_channels, &ch->key, sizeof(ch->key), found);
+			require(found == ch, "client only lists open channels");
+			listed++;
+		}
+	}
+	DL_FOREACH2(sv2_batches, ch, batch_next) {
+		require(ch->source && ch->batch_count, "only open channels are flushed");
+		batched++;
+	}
+	require(listed == HASH_COUNT(sv2_channels) &&
+		HASH_CNT(inst_hh, sv2_instances) == instances &&
+		batched == batches && sv2_batch_count == batches, "nothing missing or left over");
+}
+
 /* Anything left over here would eventually lock out all SV2 clients */
 static void require_nothing_used(void)
 {
+	check_indexes();
 	require(!sv2_channels && !sv2_channel_slots && !sv2_sources && !sv2_deferred_opens &&
-		!sessions, "everything used was given back");
+		!sv2_instances && !sv2_batches && !sessions, "everything used was given back");
 }
 
 static void check_admission_limits(void)
@@ -629,6 +665,96 @@ static void check_deferred_opens(void)
 	run_queue();
 	require_nothing_used();
 	identity_resolved = true;
+}
+
+static void check_channel_indexes(void)
+{
+	struct sv2_channel *ch[3][4], *held;
+	int64_t instance;
+	unsigned int i, j;
+
+	for (i = 0; i < 3; i++) {
+		setup_client(i + 1, "192.0.2.1");
+		for (j = 0; j < 4; j++) {
+			require(open_channel(i + 1, j & 1, 0) == OPENED, "open channel");
+			ch[i][j] = channel_find_ref(i + 1, SV2_FIRST_CHANNEL_ID + j);
+			require(ch[i][j] != NULL, "find channel");
+			channel_put(ch[i][j]); /* The table still has a ref */
+		}
+	}
+	check_indexes();
+
+	/* Only the instance's own channel gets its difficulty */
+	expected_client = 2;
+	require(sv2_strat_set_instance_diff(ch[1][2]->instance_id, 12345) == 12345,
+		"difficulty applied");
+	for (i = 0; i < 3; i++) {
+		for (j = 0; j < 4; j++)
+			require((ch[i][j]->diff == 12345) == (i == 1 && j == 2),
+				"only the instance's channel changes");
+	}
+
+	/* A cleared instance can't be found, or be confused with another */
+	instance = ch[1][2]->instance_id;
+	sv2_strat_clear_instance(instance);
+	sv2_strat_clear_instance(instance);
+	check_indexes();
+	require(!ch[1][2]->instance_id && sv2_strat_set_instance_diff(instance, 777) == 777 &&
+		ch[1][2]->diff == 12345, "cleared instance isn't found");
+	sessions--; /* The stratifier dropped this one, so it won't be closed */
+
+	/* Batches are listed until sent, and only sent once old enough */
+	expected_client = 1;
+	note_share_success(ch[0][0], 1, 1);
+	note_share_success(ch[0][0], 2, 1);
+	note_share_success(ch[0][1], 1, 1);
+	check_indexes();
+	require(sv2_batch_count == 2, "one entry per batch");
+	ch[0][1]->batch_start.tv_sec -= 2;
+	sv2_strat_flush_aged_shares();
+	check_indexes();
+	require(sv2_batch_count == 1 && ch[0][0]->batch_count == 2 && !ch[0][1]->batch_count,
+		"only the old batch is sent");
+
+	/* Closing a channel, one client's group, then a client, leaves the rest */
+	close_channels(1, SV2_FIRST_CHANNEL_ID);
+	check_indexes();
+	require(HASH_COUNT(sv2_channels) == 11 && !sv2_batches, "closed one channel");
+	expected_client = 3;
+	close_channels(3, SV2_EXTENDED_GROUP_ID);
+	check_indexes();
+	require(HASH_COUNT(sv2_channels) == 9, "closed a group");
+	close_channels(99, SV2_FIRST_CHANNEL_ID);
+	require(!sv2_strat_drop_client(99) && HASH_COUNT(sv2_channels) == 9,
+		"unknown client has no effect");
+	expected_client = 2;
+	require(sv2_strat_drop_client(2), "dropped a client");
+	check_indexes();
+	require(HASH_COUNT(sv2_channels) == 5, "only that client's channels were dropped");
+
+	/* A share can finish after its channel is dropped. Its batch must never
+	 * be listed, or flushing could free the channel while it's in use. */
+	expected_client = 1;
+	held = channel_find_ref(1, SV2_FIRST_CHANNEL_ID + 1);
+	note_share_success(held, 3, 1);
+	require(sv2_batches == held, "batch on an open channel");
+	sv2_strat_drop_client(1);
+	check_indexes();
+	require(!sv2_batches && held->batch_count == 1 && held->refs == 1,
+		"dropped channel's batch isn't listed");
+	flush_success_batch(held);
+	note_share_success(held, 4, 1);
+	require(!sv2_batches && held->batch_count == 1, "nor is one started after that");
+	held->batch_start.tv_sec -= 2;
+	sv2_strat_flush_aged_shares();
+	require(held->refs == 1 && held->batch_count == 1, "so it isn't flushed");
+	ack_count = 0;
+	channel_put(held);
+	require(ack_count == 1, "it is sent when the channel is freed");
+
+	expected_client = 3;
+	sv2_strat_drop_all();
+	require_nothing_used();
 }
 
 static void check_open_disconnect(bool extended)
@@ -917,6 +1043,7 @@ int main(void)
 	check_admission_limits();
 	check_source_limits();
 	check_deferred_opens();
+	check_channel_indexes();
 	check_open_disconnect(false);
 	check_open_disconnect(true);
 	check_protocol_validation();

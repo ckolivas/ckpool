@@ -18,6 +18,7 @@
 #include "connector.h"
 #include "stratifier.h"
 #include "uthash.h"
+#include "utlist.h"
 #include "sv2_cb.h"
 #include "sv2_codec.h"
 #include "sv2_jd.h"
@@ -60,6 +61,7 @@ struct sv2_client {
 	UT_hash_handle hh;
 	int64_t client_id;
 	unsigned int channels; /* Open and being opened */
+	struct sv2_channel *open_channels; /* Only those that are open */
 	unsigned int queued_shares;
 	size_t queued_share_bytes;
 	bool setup_ok;
@@ -158,10 +160,13 @@ struct sv2_chan_key {
 
 struct sv2_channel {
 	UT_hash_handle hh;
+	UT_hash_handle inst_hh;		/* sv2_instances, while instance_id is set */
+	struct sv2_channel *client_prev, *client_next;	/* Client's open_channels */
+	struct sv2_channel *batch_prev, *batch_next;	/* sv2_batches, or NULL */
 	struct sv2_chan_key key;	/* HASH key (memset padding when set) */
 	int64_t client_id;
 	uint32_t channel_id;
-	struct sv2_source *source;	/* charged for this channel */
+	struct sv2_source *source;	/* charged for this, NULL once unhashed */
 	int64_t instance_id;	/* stratum_instance for accounting */
 	bool standard;
 	char user_identity[SV2_MAX_STR_LEN + 1];
@@ -198,7 +203,16 @@ static struct sv2_source *sv2_sources;
 /* Channels open and being opened, and opens waiting on bitcoind */
 static unsigned int sv2_channel_slots;
 static unsigned int sv2_deferred_opens;
+/* Every open channel is in sv2_channels and its client's open_channels, and
+ * also in sv2_instances by instance_id if it has one. Use these instead of
+ * looking through every channel for the ones wanted, as that holds sv2_lock
+ * for longer the more channels there are. Only channel_hash_locked() and
+ * channel_unhash_locked() add and remove channels, keeping them consistent. */
 static struct sv2_channel *sv2_channels;
+static struct sv2_channel *sv2_instances;
+/* Open channels with a success batch waiting to be sent */
+static struct sv2_channel *sv2_batches;
+static unsigned int sv2_batch_count;
 static mutex_t sv2_lock;
 static pthread_once_t sv2_lock_once = PTHREAD_ONCE_INIT;
 
@@ -522,11 +536,10 @@ static uint32_t reserve_channel(struct sv2_client *c, struct sv2_source **source
 	return id;
 }
 
-/* Caller holds sv2_lock. c is NULL if it has already been dropped. */
+/* Caller holds sv2_lock */
 static void release_channel_locked(struct sv2_client *c, struct sv2_source *source)
 {
-	if (c)
-		c->channels--;
+	c->channels--;
 	sv2_channel_slots--;
 	source->channels--;
 	source_put_locked(source);
@@ -539,15 +552,51 @@ static void release_channel(struct sv2_client *c, struct sv2_source *source)
 	mutex_unlock(&sv2_lock);
 }
 
+/*
+ * Caller holds sv2_lock. A channel that is no longer open must not be in
+ * sv2_batches: something else may still be using it, but flushing takes a ref
+ * on those it finds, and the last one could already have been dropped.
+ */
+static void batch_add_locked(struct sv2_channel *ch)
+{
+	if (ch->batch_prev || !ch->source)
+		return;
+	DL_APPEND2(sv2_batches, ch, batch_prev, batch_next);
+	sv2_batch_count++;
+}
+
+static void batch_del_locked(struct sv2_channel *ch)
+{
+	/* The list is circular backwards so this is always set while in it */
+	if (!ch->batch_prev)
+		return;
+	DL_DELETE2(sv2_batches, ch, batch_prev, batch_next);
+	ch->batch_prev = ch->batch_next = NULL;
+	sv2_batch_count--;
+}
+
+/* Caller holds sv2_lock, has checked c is still connected, and gives the
+ * table a ref. The channel takes over the reservation made for it. */
+static void channel_hash_locked(struct sv2_client *c, struct sv2_channel *ch)
+{
+	HASH_ADD(hh, sv2_channels, key, sizeof(ch->key), ch);
+	HASH_ADD(inst_hh, sv2_instances, instance_id, sizeof(ch->instance_id), ch);
+	DL_APPEND2(c->open_channels, ch, client_prev, client_next);
+}
+
 /* Caller holds sv2_lock and still has to drop the table's ref. Channels are
- * only ever hashed while their client is, so any client with this id now is
- * the one it was reserved for. */
+ * only ever hashed while their client is, so this has to be done before
+ * unhashing the client. */
 static void channel_unhash_locked(struct sv2_channel *ch)
 {
 	struct sv2_client *c;
 
 	HASH_DEL(sv2_channels, ch);
+	if (ch->instance_id)
+		HASH_DELETE(inst_hh, sv2_instances, ch);
 	HASH_FIND_I64(sv2_clients, &ch->client_id, c);
+	DL_DELETE2(c->open_channels, ch, client_prev, client_next);
+	batch_del_locked(ch);
 	release_channel_locked(c, ch->source);
 	ch->source = NULL;
 }
@@ -564,30 +613,30 @@ bool sv2_strat_drop_client(int64_t client_id)
 	ensure_lock();
 	mutex_lock(&sv2_lock);
 	HASH_FIND_I64(sv2_clients, &client_id, c);
-	if (c) {
-		/* Unhash and drop the table ref; handlers may still hold refs. */
-		HASH_DEL(sv2_clients, c);
-		client_unref_locked(c);
+	if (!c) {
+		mutex_unlock(&sv2_lock);
+		return false;
 	}
 	/*
-	 * Two-phase free: under lock only HASH_DEL + unref. Last-ref channels
-	 * are collected and freed after unlock so unref never unlocks mid-ITER.
+	 * Two-phase free: under lock only unhash + unref. Last-ref channels
+	 * are collected and freed after unlock so unref never unlocks mid-loop.
 	 */
-	HASH_ITER(hh, sv2_channels, ch, tmp) {
-		if (ch->client_id == client_id) {
-			if (ch->instance_id) {
-				iids = ckrealloc(iids, (niids + 1) * sizeof(*iids));
-				iids[niids++] = ch->instance_id;
-			}
-			channel_unhash_locked(ch);
-			dead = channel_unref_locked(ch);
-			if (dead) {
-				to_free = ckrealloc(to_free,
-						    (nfree + 1) * sizeof(*to_free));
-				to_free[nfree++] = dead;
-			}
+	DL_FOREACH_SAFE2(c->open_channels, ch, tmp, client_next) {
+		if (ch->instance_id) {
+			iids = ckrealloc(iids, (niids + 1) * sizeof(*iids));
+			iids[niids++] = ch->instance_id;
+		}
+		channel_unhash_locked(ch);
+		dead = channel_unref_locked(ch);
+		if (dead) {
+			to_free = ckrealloc(to_free,
+					    (nfree + 1) * sizeof(*to_free));
+			to_free[nfree++] = dead;
 		}
 	}
+	/* Drop the table ref; handlers may still hold refs. */
+	HASH_DEL(sv2_clients, c);
+	client_unref_locked(c);
 	mutex_unlock(&sv2_lock);
 	for (i = 0; i < nfree; i++)
 		channel_finish_free(to_free[i]);
@@ -595,7 +644,7 @@ bool sv2_strat_drop_client(int64_t client_id)
 	for (i = 0; i < niids; i++)
 		stratifier_sv2_close_session(iids[i]);
 	dealloc(iids);
-	return c || niids;
+	return true;
 }
 
 /* Drop every SV2 client carried by passthrough parent_id, whose subclient
@@ -712,6 +761,7 @@ static void flush_success_batch(struct sv2_channel *ch)
 	ch->batch_last_seq = 0;
 	ch->batch_shares_sum = 0;
 	memset(&ch->batch_start, 0, sizeof(ch->batch_start));
+	batch_del_locked(ch);
 	mutex_unlock(&sv2_lock);
 
 	memset(&ok, 0, sizeof(ok));
@@ -737,8 +787,10 @@ static void note_share_success(struct sv2_channel *ch, uint32_t sequence_number,
 	tv_time(&now);
 	ensure_lock();
 	mutex_lock(&sv2_lock);
-	if (!ch->batch_count)
+	if (!ch->batch_count) {
 		copy_tv(&ch->batch_start, &now);
+		batch_add_locked(ch);
+	}
 	ch->batch_count++;
 	/* Most recently accepted submission in this batch, including wraparound. */
 	ch->batch_last_seq = sequence_number;
@@ -754,18 +806,18 @@ static void note_share_success(struct sv2_channel *ch, uint32_t sequence_number,
 /* Called on the connector's one-second tick, independent of new shares/jobs. */
 void sv2_strat_flush_aged_shares(void)
 {
-	struct sv2_channel *ch, *tmp, **list = NULL;
+	struct sv2_channel *ch, **list = NULL;
 	unsigned int n = 0, i;
 	tv_t now;
 
 	tv_time(&now);
 	ensure_lock();
 	mutex_lock(&sv2_lock);
-	HASH_ITER(hh, sv2_channels, ch, tmp) {
-		if (!ch->batch_count || tvdiff(&now, &ch->batch_start) < SV2_SUCCESS_BATCH_SECS)
+	DL_FOREACH2(sv2_batches, ch, batch_next) {
+		if (tvdiff(&now, &ch->batch_start) < SV2_SUCCESS_BATCH_SECS)
 			continue;
 		if (!list)
-			list = ckalloc(HASH_COUNT(sv2_channels) * sizeof(*list));
+			list = ckalloc(sv2_batch_count * sizeof(*list));
 		ch->refs++;
 		list[n++] = ch;
 	}
@@ -1290,7 +1342,7 @@ static uint8_t *handle_open_standard(struct sv2_client *c, const uint8_t *payloa
 		return NULL;
 	}
 	ch->refs = 2;
-	HASH_ADD(hh, sv2_channels, key, sizeof(ch->key), ch);
+	channel_hash_locked(c, ch);
 	memset(&ok, 0, sizeof(ok));
 	ok.request_id = o.request_id;
 	ok.channel_id = ch_id;
@@ -1307,9 +1359,12 @@ static uint8_t *handle_open_standard(struct sv2_client *c, const uint8_t *payloa
 
 		ensure_lock();
 		mutex_lock(&sv2_lock);
-		channel_unhash_locked(ch);
-		/* Drop table + handler pins; free after unlock. */
-		(void)channel_unref_locked(ch);
+		/* Drop table + handler pins; free after unlock. The client
+		 * may have left and dropped the table's already. */
+		if (ch->source) {
+			channel_unhash_locked(ch);
+			(void)channel_unref_locked(ch);
+		}
 		dead = channel_unref_locked(ch);
 		mutex_unlock(&sv2_lock);
 		if (dead)
@@ -1723,7 +1778,7 @@ static uint8_t *handle_open_extended(struct sv2_client *c, const uint8_t *payloa
 		return NULL;
 	}
 	ch->refs = 2;
-	HASH_ADD(hh, sv2_channels, key, sizeof(ch->key), ch);
+	channel_hash_locked(c, ch);
 	memset(&ok, 0, sizeof(ok));
 	ok.request_id = o.request_id;
 	ok.channel_id = ch_id;
@@ -1741,8 +1796,10 @@ static uint8_t *handle_open_extended(struct sv2_client *c, const uint8_t *payloa
 
 		ensure_lock();
 		mutex_lock(&sv2_lock);
-		channel_unhash_locked(ch);
-		(void)channel_unref_locked(ch);
+		if (ch->source) {
+			channel_unhash_locked(ch);
+			(void)channel_unref_locked(ch);
+		}
 		dead = channel_unref_locked(ch);
 		mutex_unlock(&sv2_lock);
 		if (dead)
@@ -1781,7 +1838,7 @@ static uint8_t *handle_set_custom_mining_job(struct sv2_client *c, const uint8_t
 	struct sv2_set_custom_mining_job req;
 	struct sv2_set_custom_mining_job_success ok;
 	struct sv2_set_custom_mining_job_error err;
-	struct sv2_channel *ch, *tmp, *members[SV2_MAX_CHANNELS_CLIENT];
+	struct sv2_channel *ch, *members[SV2_MAX_CHANNELS_CLIENT];
 	unsigned int nmembers = 0, n;
 	struct sv2_custom_job *cj = NULL;
 	uint8_t pbuf[128];
@@ -1813,8 +1870,8 @@ static uint8_t *handle_set_custom_mining_job(struct sv2_client *c, const uint8_t
 	/* Group membership is fixed by channel kind and full extranonce size.
 	 * Take all references together so an error never installs a partial group. */
 	mutex_lock(&sv2_lock);
-	HASH_ITER(hh, sv2_channels, ch, tmp) {
-		if (ch->client_id != c->client_id || ch->standard || !ch->instance_id)
+	DL_FOREACH2(c->open_channels, ch, client_next) {
+		if (ch->standard || !ch->instance_id)
 			continue;
 		if (req.channel_id == ch->channel_id || req.channel_id == SV2_EXTENDED_GROUP_ID) {
 			ch->refs++;
@@ -2216,58 +2273,50 @@ void sv2_strat_note_client(int64_t client_id, const char *address, int server)
 
 double sv2_strat_set_instance_diff(int64_t instance_id, double diff)
 {
-	struct sv2_channel *ch, *tmp;
-	struct sv2_channel **list = NULL;
-	double applied;
-	int n = 0, i;
+	struct sv2_channel *ch;
 
 	if (instance_id < 1 || !isfinite(diff) || diff < 1.0)
 		return diff;
 	diff = clamp_channel_diff(diff);
-	applied = diff;
 
 	ensure_lock();
 	mutex_lock(&sv2_lock);
-	HASH_ITER(hh, sv2_channels, ch, tmp) {
-		if (ch->instance_id != instance_id)
-			continue;
+	HASH_FIND(inst_hh, sv2_instances, &instance_id, sizeof(instance_id), ch);
+	if (ch) {
 		ch->diff = diff;
 		ch->refs++;
-		list = ckrealloc(list, (n + 1) * sizeof(*list));
-		list[n++] = ch;
 	}
 	mutex_unlock(&sv2_lock);
+	if (!ch)
+		return diff;
 
-	for (i = 0; i < n; i++) {
-		push_set_target(list[i]);
-		/* push_set_target may raise diff to honour max_target */
-		mutex_lock(&sv2_lock);
-		if (list[i]->diff > applied)
-			applied = list[i]->diff;
-		mutex_unlock(&sv2_lock);
-		channel_put(list[i]);
-	}
-	dealloc(list);
-	LOGINFO("SV2 SetTarget instance %"PRId64" diff %.1f channels=%d",
-		instance_id, applied, n);
-	return applied;
+	push_set_target(ch);
+	/* push_set_target may raise diff to honour max_target */
+	mutex_lock(&sv2_lock);
+	if (ch->diff > diff)
+		diff = ch->diff;
+	mutex_unlock(&sv2_lock);
+	LOGINFO("SV2 SetTarget instance %"PRId64" diff %.1f ch %u client %"PRId64,
+		instance_id, diff, ch->channel_id, ch->client_id);
+	channel_put(ch);
+	return diff;
 }
 
 void sv2_strat_clear_instance(int64_t instance_id)
 {
-	struct sv2_channel *ch, *tmp;
+	struct sv2_channel *ch;
 
 	if (instance_id < 1)
 		return;
 	ensure_lock();
 	mutex_lock(&sv2_lock);
-	HASH_ITER(hh, sv2_channels, ch, tmp) {
-		if (ch->instance_id == instance_id) {
-			LOGINFO("SV2 clear instance %"PRId64" from ch %u client %"PRId64,
-				instance_id, ch->channel_id, ch->client_id);
-			ch->instance_id = 0;
-			channel_clear_custom_locked(ch);
-		}
+	HASH_FIND(inst_hh, sv2_instances, &instance_id, sizeof(instance_id), ch);
+	if (ch) {
+		LOGINFO("SV2 clear instance %"PRId64" from ch %u client %"PRId64,
+			instance_id, ch->channel_id, ch->client_id);
+		HASH_DELETE(inst_hh, sv2_instances, ch);
+		ch->instance_id = 0;
+		channel_clear_custom_locked(ch);
 	}
 	mutex_unlock(&sv2_lock);
 }
@@ -2283,12 +2332,17 @@ static void close_channels(int64_t client_id, uint32_t channel_id)
 	struct sv2_channel *ch, *tmp, *dead, **to_free = NULL;
 	int nfree = 0, niids = 0, i;
 	int64_t *iids = NULL;
+	struct sv2_client *c;
 
 	ensure_lock();
 	mutex_lock(&sv2_lock);
-	HASH_ITER(hh, sv2_channels, ch, tmp) {
-		if (ch->client_id != client_id)
-			continue;
+	HASH_FIND_I64(sv2_clients, &client_id, c);
+	if (!c) {
+		mutex_unlock(&sv2_lock);
+		return;
+	}
+	/* Bounded by SV2_MAX_CHANNELS_CLIENT */
+	DL_FOREACH_SAFE2(c->open_channels, ch, tmp, client_next) {
 		if (group ? ch->standard != (channel_id == SV2_STANDARD_GROUP_ID) :
 		    ch->channel_id != channel_id)
 			continue;

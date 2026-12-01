@@ -594,6 +594,21 @@ static void stratifier_drop_id(const int64_t id)
 	send_proc(ckpool.stratifier, buf);
 }
 
+#ifdef HAVE_SV2
+/* Each kind of client only has state in one place, so don't make SV1 clients
+ * leaving wait on the locks for SV2 state they don't have. */
+static void sv2_drop_id(const int64_t id, const bool sv2, const bool sv2_jd,
+			const bool passthrough)
+{
+	if (sv2_jd)
+		sv2_jd_drop_client(id);
+	else if (sv2)
+		sv2_strat_drop_client(id);
+	else if (passthrough)
+		sv2_strat_drop_passthrough(id);
+}
+#endif
+
 /* Complete the side effects after __drop_client has atomically invalidated and
  * unhashed a client under cdata->lock. Client must hold a reference count. */
 static int finish_drop_client(client_instance_t *client, int fd)
@@ -614,10 +629,7 @@ static int finish_drop_client(client_instance_t *client, int fd)
 		LOGDEBUG("Connector dropped fd %d", fd);
 		stratifier_drop_id(client_id);
 #ifdef HAVE_SV2
-		sv2_strat_drop_client(client_id);
-		sv2_jd_drop_client(client_id);
-		if (passthrough)
-			sv2_strat_drop_passthrough(client_id);
+		sv2_drop_id(client_id, client->sv2, client->sv2_jd, passthrough);
 #endif
 	}
 
@@ -688,8 +700,12 @@ static int invalidate_client(cdata_t *cdata, client_instance_t *client)
 static void drop_all_clients(cdata_t *cdata)
 {
 	client_instance_t *client, *tmp;
-	int64_t *ids = NULL;
-	bool *pts = NULL;
+	struct dropped {
+		int64_t id;
+		bool passthrough;
+		bool sv2;
+		bool sv2_jd;
+	} *drops = NULL;
 	int n = 0, i;
 
 	/*
@@ -699,29 +715,27 @@ static void drop_all_clients(cdata_t *cdata)
 	 */
 	ck_wlock(&cdata->lock);
 	HASH_ITER(hh, cdata->clients, client, tmp) {
-		int64_t id = client->id;
-		bool passthrough = client->passthrough;
+		struct dropped drop = { .id = client->id, .passthrough = client->passthrough };
 
+#ifdef HAVE_SV2
+		drop.sv2 = client->sv2;
+		drop.sv2_jd = client->sv2_jd;
+#endif
 		if (__drop_client(cdata, client) > -1) {
-			ids = ckrealloc(ids, (n + 1) * sizeof(*ids));
-			pts = ckrealloc(pts, (n + 1) * sizeof(*pts));
-			pts[n] = passthrough;
-			ids[n++] = id;
+			drops = ckrealloc(drops, (n + 1) * sizeof(*drops));
+			drops[n++] = drop;
 		}
 	}
 	ck_wunlock(&cdata->lock);
 
 	for (i = 0; i < n; i++) {
-		stratifier_drop_id(ids[i]);
+		stratifier_drop_id(drops[i].id);
 #ifdef HAVE_SV2
-		sv2_strat_drop_client(ids[i]);
-		sv2_jd_drop_client(ids[i]);
-		if (pts[i])
-			sv2_strat_drop_passthrough(ids[i]);
+		sv2_drop_id(drops[i].id, drops[i].sv2, drops[i].sv2_jd,
+			    drops[i].passthrough);
 #endif
 	}
-	dealloc(ids);
-	dealloc(pts);
+	dealloc(drops);
 }
 
 static void send_client(cdata_t *cdata, int64_t id, char *buf);
