@@ -33,6 +33,9 @@
  * still have a finite ceiling so a compromised peer cannot grow the recv
  * buffer without bound. */
 #define MAX_REMOTE_MSGSIZE (16 * 1024 * 1024)
+/* How long work sent to a client may go unacknowledged before giving up on it,
+ * long enough to ride out brief network outages. */
+#define CLIENT_USER_TIMEOUT_MS 120000
 /* A passthrough parent multiplexes many clients and carries base64 encoded
  * SV2 frames, so its lines may exceed a miner's MAX_MSGSIZE. */
 #define MAX_PASSTHROUGH_MSGSIZE (64 * 1024)
@@ -463,6 +466,8 @@ static int accept_client(cdata_t *cdata, const int epfd, const uint64_t server)
 	}
 
 	keep_sockalive(fd);
+	/* Not in keep_sockalive(), which is also used upstream */
+	user_timeout_socket(fd, CLIENT_USER_TIMEOUT_MS);
 	noblock_socket(fd);
 
 	LOGINFO("Connected new client %d on socket %d to %d active clients from %s:%d",

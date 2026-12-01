@@ -322,6 +322,11 @@ SV2 version rolling entirely.
 `"dropidle"` : Drop clients which have been idle for this duration in seconds,
 use 0 to disable. Default 0.
 
+Separately from this, a client connection is closed if work sent to it goes
+unacknowledged for 2 minutes, as happens when a miner disappears without
+closing its connection. A client that is idle but still connected is
+unaffected.
+
 `"serverurl"` : This is the IP(s) to try to bind ckpool uniquely to, otherwise
 it will attempt to bind to all interfaces in port 3333 by default in pool mode
 and 3334 in proxy mode. Multiple entries can be specified as an array by

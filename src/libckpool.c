@@ -641,6 +641,19 @@ void keep_sockalive(int fd)
 	setsockopt(fd, SOL_TCP, TCP_KEEPINTVL, &tcp_keepintvl, sizeof(tcp_keepintvl));
 }
 
+/* Close a connection once data sent on it has gone unacknowledged for ms, or
+ * couldn't be sent for that long because the peer stopped reading. Without
+ * this, a peer that vanished without closing the connection keeps it open
+ * until the kernel gives up retransmitting, which takes about 16 minutes by
+ * default, as data regularly sent to it stops keepalive ever running. A live
+ * peer acknowledges whatever reaches it, so this never closes one for being
+ * idle. */
+void user_timeout_socket(int fd, const unsigned int ms)
+{
+	if (unlikely(setsockopt(fd, SOL_TCP, TCP_USER_TIMEOUT, &ms, sizeof(ms))))
+		LOGDEBUG("Failed to set TCP_USER_TIMEOUT on socket %d", fd);
+}
+
 void nolinger_socket(int fd)
 {
 	const struct linger so_linger = { 1, 0 };

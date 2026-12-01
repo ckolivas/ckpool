@@ -565,6 +565,7 @@ bool url_from_serverurl(char *serverurl, char *newurl, char *newport);
 bool url_from_socket(const int sockd, char *url, char *port);
 
 void keep_sockalive(int fd);
+void user_timeout_socket(int fd, const unsigned int ms);
 void nolinger_socket(int fd);
 void noblock_socket(int fd);
 void block_socket(int fd);
