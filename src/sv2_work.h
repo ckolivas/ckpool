@@ -41,6 +41,13 @@ bool stratifier_sv2_snapshot_work(struct sv2_work_snap *out, int64_t instance_id
  * is not yet initialised. */
 bool stratifier_sv2_alloc_enonce1(uint8_t *out, int len);
 
+/* If username is an existing address based user, get its script type. */
+bool stratifier_user_address(const char *username, bool *script, bool *segwit);
+
+/* Can the account in user_identity be looked up without asking bitcoind? If
+ * not, stratifier_sv2_open_session() may block on it for a long time. */
+bool stratifier_sv2_identity_resolved(const char *user_identity);
+
 /* Create authorised stratum_instance for an SV2 channel. On success fills
  * *out_instance_id. Returns false if auth rejected (e.g. invalid solo address). */
 bool stratifier_sv2_open_session(int64_t connector_id, uint32_t channel_id,

@@ -13,31 +13,39 @@
 
 #include "libckpool.h"
 #include "sv2_conn.h"
+#include "uthash.h"
 
 static struct sv2_noise_server_keys g_sv2_keys;
 static bool g_sv2_keys_ready;
 
 /*
- * Per-IP handshake throttle: open-addressed table.
- * - Rate window: max SV2_HS_MAX_PER_MIN starts per IP per 60s.
+ * Per-source handshake throttle, see address_source() for what a source is.
+ * - Rate window: max SV2_HS_MAX_PER_MIN starts per source per 60s.
  * - Global: max SV2_HS_MAX_GLOBAL concurrent in-flight handshakes.
- * - Bucket TTL: entries idle past SV2_HS_BUCKET_TTL are reclaimable so a
- *   multi-IP flood / natural churn cannot permanently fill the table.
+ * - A source is forgotten once its window ends. Should more than
+ *   SV2_HS_MAX_SOURCES be within their window at once, the oldest is forgotten
+ *   early instead of refusing a new one. That only helps a peer with more
+ *   sources than that, which a per-source limit can't restrain anyway, while
+ *   refusing would lock out everyone else.
  */
-#define SV2_HS_BUCKETS		512
+#define SV2_HS_MAX_SOURCES	65536
 #define SV2_HS_MAX_PER_MIN	30
 #define SV2_HS_MAX_GLOBAL	256
 #define SV2_HS_WINDOW_SECS	60
-#define SV2_HS_BUCKET_TTL	120	/* must be >= SV2_HS_WINDOW_SECS */
+/* Expired sources freed per handshake. Each adds at most one, so anything
+ * over one keeps up while bounding the time spent under the lock. */
+#define SV2_HS_EXPIRE_BATCH	4
 
-struct sv2_hs_bucket {
-	char addr[64];
+struct sv2_hs_source {
+	UT_hash_handle hh;
+	char addr[INET6_ADDRSTRLEN];
 	time_t window_start;
 	int count;
-	bool used;
 };
 
-static struct sv2_hs_bucket g_hs[SV2_HS_BUCKETS];
+/* Kept in order of window_start, oldest first, as each is added at the end
+ * when its window starts. */
+static struct sv2_hs_source *g_hs;
 static mutex_t g_hs_lock;
 static int g_hs_global_inflight;
 static pthread_once_t g_hs_lock_once = PTHREAD_ONCE_INIT;
@@ -76,90 +84,68 @@ const struct sv2_noise_server_keys *sv2_get_server_keys(void)
 	return g_sv2_keys_ready ? &g_sv2_keys : NULL;
 }
 
-static unsigned hs_hash(const char *addr)
+/* A window starting in the future means the clock was set back. */
+static bool hs_expired(const struct sv2_hs_source *hs, time_t now)
 {
-	unsigned h = 5381;
-	int c;
-
-	while ((c = (unsigned char)*addr++))
-		h = ((h << 5) + h) + (unsigned)c;
-	return h % SV2_HS_BUCKETS;
+	return now < hs->window_start || now >= hs->window_start + SV2_HS_WINDOW_SECS;
 }
 
-static void hs_claim_bucket(struct sv2_hs_bucket *b, const char *address_name,
-			    time_t now)
+static void hs_forget_locked(struct sv2_hs_source *hs)
 {
-	snprintf(b->addr, sizeof(b->addr), "%s", address_name);
-	b->window_start = now;
-	b->count = 0;
-	b->used = true;
+	HASH_DEL(g_hs, hs);
+	dealloc(hs);
 }
 
-/* True if this entry has been idle long enough to forget the IP. */
-static bool hs_bucket_stale(const struct sv2_hs_bucket *b, time_t now)
+/* Find source with its current window, starting one if it has none. Caller
+ * holds g_hs_lock. */
+static struct sv2_hs_source *hs_get_locked(const char *source, time_t now)
 {
-	return b->used && now >= b->window_start + SV2_HS_BUCKET_TTL;
+	struct sv2_hs_source *hs;
+	int i;
+
+	for (i = 0; i < SV2_HS_EXPIRE_BATCH && g_hs && hs_expired(g_hs, now); i++) {
+		hs = g_hs;
+		hs_forget_locked(hs);
+	}
+	HASH_FIND_STR(g_hs, source, hs);
+	if (hs) {
+		if (!hs_expired(hs, now))
+			return hs;
+		hs_forget_locked(hs);
+	}
+	if (HASH_COUNT(g_hs) >= SV2_HS_MAX_SOURCES) {
+		hs = g_hs;
+		hs_forget_locked(hs);
+	}
+	hs = ckzalloc(sizeof(*hs));
+	snprintf(hs->addr, sizeof(hs->addr), "%s", source);
+	hs->window_start = now;
+	HASH_ADD_STR(g_hs, addr, hs);
+	return hs;
 }
 
 /*
- * Find matching bucket, free slot, or reclaim a stale one (linear probe).
- * Caller holds g_hs_lock. create=false: match only.
- */
-static struct sv2_hs_bucket *hs_lookup(const char *address_name, bool create,
-				      time_t now)
-{
-	unsigned start = hs_hash(address_name);
-	unsigned i;
-	struct sv2_hs_bucket *stale = NULL;
-
-	for (i = 0; i < SV2_HS_BUCKETS; i++) {
-		struct sv2_hs_bucket *b = &g_hs[(start + i) % SV2_HS_BUCKETS];
-
-		if (b->used && strcmp(b->addr, address_name) == 0)
-			return b;
-		if (!b->used) {
-			if (!create)
-				return NULL;
-			hs_claim_bucket(b, address_name, now);
-			return b;
-		}
-		/* Remember first stale slot on the probe chain for reclaim. */
-		if (create && !stale && hs_bucket_stale(b, now))
-			stale = b;
-	}
-	if (create && stale) {
-		hs_claim_bucket(stale, address_name, now);
-		return stale;
-	}
-	return NULL;
-}
-
-/*
- * Atomically enforce per-IP rate + global inflight and reserve a slot.
+ * Atomically enforce per-source rate + global inflight and reserve a slot.
  * Must run before sv2_conn_new() so ECDH cost is only paid after a grant.
  */
 bool sv2_handshake_try_reserve(const char *address_name)
 {
-	struct sv2_hs_bucket *b;
+	char source[INET6_ADDRSTRLEN];
+	struct sv2_hs_source *hs;
 	time_t now = time(NULL);
 	bool ok = false;
 
 	if (!address_name || !address_name[0])
 		return false;
+	address_source(source, address_name);
 	ensure_hs_lock();
 	mutex_lock(&g_hs_lock);
 	if (g_hs_global_inflight >= SV2_HS_MAX_GLOBAL)
 		goto out;
-	b = hs_lookup(address_name, true, now);
-	if (!b)
+	hs = hs_get_locked(source, now);
+	if (hs->count >= SV2_HS_MAX_PER_MIN)
 		goto out;
-	if (now >= b->window_start + SV2_HS_WINDOW_SECS) {
-		b->window_start = now;
-		b->count = 0;
-	}
-	if (b->count >= SV2_HS_MAX_PER_MIN)
-		goto out;
-	b->count++;
+	hs->count++;
 	g_hs_global_inflight++;
 	ok = true;
 out:

@@ -50,6 +50,13 @@
 
 #define SV2_JD_TOKEN_BYTES		16
 #define SV2_JD_MAX_TOKENS_PER_MIN	20
+/* Allocations waiting for bitcoind to validate an address. A client can only
+ * have as many as it could be given tokens for. */
+#define SV2_JD_MAX_DEFERRED_CLIENT	SV2_JD_MAX_TOKENS_PER_MIN
+#define SV2_JD_MAX_DEFERRED_GLOBAL	1024
+/* More than the largest AllocateMiningJobToken, whose identity is at most 255
+ * bytes */
+#define SV2_JD_MAX_ALLOCATE_PAYLOAD	512
 #define SV2_JD_MAX_DECLARES_PER_MIN	30
 /*
  * Token lifetime. JDC keeps allocated tokens in a FIFO and may pop an
@@ -131,6 +138,7 @@ struct sv2_jd_client {
 	 * identity is separate from the mining connection's user_identity and
 	 * nothing cross-checks them, so an operator needs to see both. */
 	bool user_logged;
+	int deferred_allocs;	/* waiting for bitcoind to validate an address */
 	time_t alloc_window_start;
 	int alloc_count;
 	time_t declare_window_start;
@@ -248,6 +256,9 @@ static pthread_once_t jd_validate_once = PTHREAD_ONCE_INIT;
  */
 static ckmsgq_t *jd_submit_q;
 static pthread_once_t jd_submit_once = PTHREAD_ONCE_INIT;
+static ckmsgq_t *jd_allocq;
+static pthread_once_t jd_allocq_once = PTHREAD_ONCE_INIT;
+static int jd_deferred_allocs; /* Under jd_lock */
 
 #define SV2_JD_PUSH_MAX_INFLIGHT 4
 #define SV2_JD_PUSH_RATE 4
@@ -2150,6 +2161,24 @@ static void token_set_payout_from_outputs_locked(struct sv2_jd_token *tok,
 	tok->has_payout = true;
 }
 
+/* Serialise one zero value output paying script. Returns its length. */
+static uint16_t payout_output(uint8_t *out, size_t outsz, const uint8_t *script,
+			      size_t script_len)
+{
+	uint8_t *p = out;
+
+	/* count(1) + value(8)=0 + script_len(1) + script */
+	if (outsz < 1 + 8 + 1 + script_len)
+		return 0;
+	*p++ = 0x01; /* output count */
+	memset(p, 0, 8); /* 0 sats */
+	p += 8;
+	*p++ = (uint8_t)script_len;
+	memcpy(p, script, script_len);
+	p += script_len;
+	return (uint16_t)(p - out);
+}
+
 /*
  * Build coinbase_tx_outputs for AllocateMiningJobToken.Success:
  * CompactSize-prefixed array of consensus outputs. First output is the pool
@@ -2169,7 +2198,6 @@ static uint16_t build_allocate_outputs(uint8_t *out, size_t outsz,
 {
 	char script[64], account[128];
 	int script_len = 0;
-	uint8_t *p = out;
 	const char *addr = NULL;
 	bool script_flag = false, segwit = false;
 
@@ -2203,7 +2231,8 @@ static uint16_t build_allocate_outputs(uint8_t *out, size_t outsz,
 		}
 		memcpy(account, user_identifier, n);
 		account[n] = '\0';
-		if (!generator_checkaddr(account, &scr, &seg)) {
+		if (!stratifier_user_address(account, &scr, &seg) &&
+		    !generator_checkaddr(account, &scr, &seg)) {
 			if (why) {
 				*why = generator_alive() ?
 					"identity is not an address bitcoind accepts" :
@@ -2232,16 +2261,16 @@ static uint16_t build_allocate_outputs(uint8_t *out, size_t outsz,
 			*why = "identity has no usable output script";
 		return 0;
 	}
-	/* 1 output: value(8)=0 + script_len(1) + script */
-	if (outsz < (size_t)(1 + 8 + 1 + script_len))
-		return 0;
-	*p++ = 0x01; /* output count */
-	memset(p, 0, 8); /* 0 sats */
-	p += 8;
-	*p++ = (uint8_t)script_len;
-	memcpy(p, script, (size_t)script_len);
-	p += script_len;
-	return (uint16_t)(p - out);
+	return payout_output(out, outsz, (uint8_t *)script, script_len);
+}
+
+/* Caller holds jd_lock. Is c still connected? */
+static bool client_live_locked(const struct sv2_jd_client *c)
+{
+	struct sv2_jd_client *live;
+
+	HASH_FIND_I64(jd_clients, &c->client_id, live);
+	return live == c;
 }
 
 static uint8_t *handle_allocate(struct sv2_jd_client *c, const uint8_t *payload,
@@ -2254,9 +2283,10 @@ static uint8_t *handle_allocate(struct sv2_jd_client *c, const uint8_t *payload,
 	uint8_t outputs[64];
 	uint16_t outputs_len = 0;
 	size_t plen = 0;
-	time_t now = time(NULL);
+	time_t now;
 	bool limited = false;
 	bool reused = false;
+	bool log_user;
 	bool per_min_hit, global_full;
 	const char *reuse_note = NULL;
 	const char *no_payout = NULL;
@@ -2268,8 +2298,12 @@ static uint8_t *handle_allocate(struct sv2_jd_client *c, const uint8_t *payload,
 
 	outputs_len = build_allocate_outputs(outputs, sizeof(outputs), req.user_identifier,
 					     &no_payout);
-	if (!c->user_logged) {
-		c->user_logged = true;
+	ensure_lock();
+	mutex_lock(&jd_lock);
+	log_user = !c->user_logged;
+	c->user_logged = true;
+	mutex_unlock(&jd_lock);
+	if (log_user) {
 		LOGNOTICE("SV2 JD client %"PRId64" user identity %s%s%s", c->client_id,
 			  req.user_identifier[0] ? req.user_identifier : "(none)",
 			  no_payout ? ", no payout constraint: " : "",
@@ -2286,6 +2320,13 @@ static uint8_t *handle_allocate(struct sv2_jd_client *c, const uint8_t *payload,
 	 */
 	ensure_lock();
 	mutex_lock(&jd_lock);
+	/* Building the outputs may have blocked on bitcoind for long enough for
+	 * the client to have left. Nothing would free a token created now. */
+	if (!client_live_locked(c)) {
+		mutex_unlock(&jd_lock);
+		return NULL;
+	}
+	now = time(NULL);
 	expire_old_tokens_locked(now);
 
 	if (!c->alloc_window_start || now >= c->alloc_window_start + 60) {
@@ -2333,11 +2374,15 @@ static uint8_t *handle_allocate(struct sv2_jd_client *c, const uint8_t *payload,
 		if (reused) {
 			/* Refresh TTL so re-handout is not near expiry. */
 			tok->created = now;
-			/* Outputs always match the token's bound user. */
-			if (!token_user_match(tok, req.user_identifier))
-				outputs_len = build_allocate_outputs(outputs,
-						sizeof(outputs), tok->user_identifier,
-						NULL);
+			/* Outputs always match the token's bound user. They
+			 * come from the token as looking the user up can block
+			 * on bitcoind, which must never happen under jd_lock. */
+			if (!token_user_match(tok, req.user_identifier)) {
+				outputs_len = tok->has_payout ?
+					payout_output(outputs, sizeof(outputs),
+						      tok->payout_script,
+						      tok->payout_script_len) : 0;
+			}
 			memset(&ok, 0, sizeof(ok));
 			ok.request_id = req.request_id;
 			ok.mining_job_token_len = tok->token_len;
@@ -2405,6 +2450,92 @@ static uint8_t *handle_allocate(struct sv2_jd_client *c, const uint8_t *payload,
 		c->client_id, req.user_identifier, req.request_id, outputs_len,
 		reused ? " (reused)" : "");
 	return reply_frame(SV2_MSG_ALLOCATE_MINING_JOB_TOKEN_SUCCESS, pbuf, plen, replylen);
+}
+
+/* An allocation that has to wait for bitcoind to validate its address */
+struct jd_deferred_alloc {
+	struct sv2_jd_client *c; /* Holds a ref */
+	uint32_t len;
+	uint8_t payload[];
+};
+
+static void deferred_alloc_process(struct jd_deferred_alloc *d)
+{
+	struct sv2_jd_client *c = d->c;
+	uint8_t *reply = NULL;
+	size_t replylen = 0;
+	bool live;
+
+	mutex_lock(&jd_lock);
+	live = client_live_locked(c);
+	mutex_unlock(&jd_lock);
+	if (live)
+		reply = handle_allocate(c, d->payload, d->len, &replylen);
+	if (reply && replylen)
+		connector_sv2_send_plain(c->client_id, reply, replylen);
+	else
+		dealloc(reply);
+
+	mutex_lock(&jd_lock);
+	jd_deferred_allocs--;
+	c->deferred_allocs--;
+	client_unref_locked(c);
+	mutex_unlock(&jd_lock);
+	dealloc(d);
+}
+
+/* Separate from the mining protocol's queue so neither can fill the other's */
+static void jd_allocq_init(void)
+{
+	jd_allocq = create_ckmsgq("jdalloc", (const void *)deferred_alloc_process);
+}
+
+/*
+ * As with opening a mining channel, see defer_open() in sv2_strat.c, only
+ * allocate on the thread that received the request if it can't block on
+ * bitcoind. Returns false if it can't, so doesn't need to wait.
+ */
+static bool defer_allocate(struct sv2_jd_client *c, const uint8_t *payload, uint32_t len)
+{
+	struct sv2_allocate_mining_job_token req;
+	struct jd_deferred_alloc *d;
+	bool full;
+
+	/* Only solo mode pays whoever the client says it is */
+	if (!ckpool.btcsolo || !c->setup_ok || !c->full_template ||
+	    !sv2_decode_allocate_mining_job_token(payload, len, &req) ||
+	    stratifier_sv2_identity_resolved(req.user_identifier))
+		return false;
+
+	/* It has been decoded so anything past the largest message is junk */
+	if (len > SV2_JD_MAX_ALLOCATE_PAYLOAD)
+		len = SV2_JD_MAX_ALLOCATE_PAYLOAD;
+	pthread_once(&jd_allocq_once, jd_allocq_init);
+
+	mutex_lock(&jd_lock);
+	full = c->deferred_allocs >= SV2_JD_MAX_DEFERRED_CLIENT ||
+	       jd_deferred_allocs >= SV2_JD_MAX_DEFERRED_GLOBAL;
+	if (!full) {
+		c->deferred_allocs++;
+		jd_deferred_allocs++;
+		c->refs++;
+	}
+	mutex_unlock(&jd_lock);
+
+	if (unlikely(full)) {
+		/* There's no error response to send for this */
+		JD_STAT_INC(allocate_rate_limited);
+		LOGWARNING("SV2 JD AllocateMiningJobToken client %"PRId64
+			   " dropped, too many waiting on address checks", c->client_id);
+		return true;
+	}
+
+	d = ckalloc(sizeof(*d) + len);
+	d->c = c;
+	d->len = len;
+	memcpy(d->payload, payload, len);
+	ckmsgq_add(jd_allocq, d);
+	return true;
 }
 
 static uint8_t *handle_declare(struct sv2_jd_client *c, const uint8_t *payload,
@@ -3374,7 +3505,8 @@ uint8_t *sv2_jd_handle_frame(int64_t client_id, const uint8_t *frame,
 		ret = handle_setup(c, payload, plen, replylen);
 		break;
 	case SV2_MSG_ALLOCATE_MINING_JOB_TOKEN:
-		ret = handle_allocate(c, payload, plen, replylen);
+		if (!defer_allocate(c, payload, plen))
+			ret = handle_allocate(c, payload, plen, replylen);
 		break;
 	case SV2_MSG_DECLARE_MINING_JOB:
 		ret = handle_declare(c, payload, plen, replylen);

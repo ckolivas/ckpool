@@ -14,7 +14,6 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
-#include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <math.h>
@@ -6309,21 +6308,6 @@ static bool user_check_address(sdata_t *sdata, user_instance_t *user, const char
 	return user_publish_address(sdata, user, username, script, segwit);
 }
 
-/* Cheap local filter for usernames that cannot be any bitcoin address on any
- * network, base58 or bech32, to spare bitcoind a validateaddress call. */
-static bool address_plausible(const char *username)
-{
-	size_t len = strlen(username), i;
-
-	if (len < 25 || len > 90)
-		return false;
-	for (i = 0; i < len; i++) {
-		if (!isalnum((unsigned char)username[i]))
-			return false;
-	}
-	return true;
-}
-
 static bool user_exists(sdata_t *sdata, const char *username)
 {
 	user_instance_t *user;
@@ -6364,8 +6348,7 @@ static user_instance_t *generate_user(stratum_instance_t *client,
 	 * check it before it gets a permanent user record and a slot counted
 	 * against maxusers. */
 	if (ckpool.btcsolo && !user_exists(sdata, username)) {
-		if (!address_plausible(username) ||
-		    !generator_checkaddr(username, &script, &segwit)) {
+		if (!generator_checkaddr(username, &script, &segwit)) {
 			LOGINFO("Client %s %s rejected invalid address username %s",
 				client->identity, client->address, username);
 			*why = "Invalid bitcoin address";
@@ -7271,6 +7254,36 @@ bool stratifier_sv2_alloc_enonce1(uint8_t *out, int len)
 	ck_wunlock(&sdata->instance_lock);
 	memcpy(out, &enonce1_le, len);
 	return true;
+}
+
+bool stratifier_user_address(const char *username, bool *script, bool *segwit)
+{
+	sdata_t *sdata = ckpool.sdata;
+	user_instance_t *user;
+	bool ret = false;
+
+	ck_rlock(&sdata->instance_lock);
+	HASH_FIND_STR(sdata->user_instances, username, user);
+	if (user && user->btcaddress) {
+		*script = user->script;
+		*segwit = user->segwit;
+		ret = true;
+	}
+	ck_runlock(&sdata->instance_lock);
+
+	return ret;
+}
+
+bool stratifier_sv2_identity_resolved(const char *user_identity)
+{
+	bool script, segwit;
+	char username[128];
+
+	/* Same account as generate_user() takes from a workername */
+	snprintf(username, sizeof(username), "%.*s",
+		 (int)strcspn(user_identity, "._"), user_identity);
+	return stratifier_user_address(username, &script, &segwit) ||
+	       generator_addr_resolved(username);
 }
 
 bool stratifier_sv2_open_session(int64_t connector_id, uint32_t channel_id,

@@ -124,6 +124,10 @@ struct server_instance {
 	bool notify;
 	bool alive;
 	connsock_t cs;
+	/* Only used to validate addresses. Calls on one connsock are
+	 * serialised, and the rate of these is up to whoever connects to us,
+	 * so they can't share one with block templates and submissions. */
+	connsock_t addrcs;
 };
 
 typedef struct server_instance server_instance_t;
@@ -340,6 +344,10 @@ struct ckpool_instance {
 	/* Optional paths to Noise authority / server static key material. */
 	char *sv2_authority_key;
 	char *sv2_static_key;
+	/* Most SV2 mining channels in total, and from any one source address.
+	 * 0 = default, see max_channels() and max_source_channels(). */
+	int sv2_max_channels;
+	int sv2_max_source_channels;
 	/* Per-serverurl: true if this bind is SV2 (binary), not SV1 JSON. */
 	bool *server_sv2;
 	/* Per-serverurl: true if SV2 bind is Job Declaration (not Mining). */

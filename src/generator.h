@@ -22,6 +22,7 @@ struct genwork *generator_getbase(void);
 uint32_t generator_get_block_mintime(const char *hash);
 int generator_getbest(char *hash);
 bool generator_alive(void);
+bool generator_addr_resolved(const char *addr);
 bool generator_checkaddr(const char *addr, bool *script, bool *segwit);
 char *generator_checktxn(const char *txn);
 char *generator_get_txn(const char *hash);

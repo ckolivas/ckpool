@@ -1761,6 +1761,26 @@ char *http_base64(const char *src)
 	return (str);
 }
 
+/* What per source limits should treat address as: an IPv4 address itself, or
+ * the /64 of an IPv6 address since a single host is commonly given all of one.
+ * An IPv4 mapped address is the IPv4 address it carries, as they all share one
+ * /64. Anything that isn't an address is used as is. */
+void address_source(char source[INET6_ADDRSTRLEN], const char *address)
+{
+	struct in6_addr in6;
+
+	if (inet_pton(AF_INET6, address, &in6) == 1) {
+		if (IN6_IS_ADDR_V4MAPPED(&in6)) {
+			inet_ntop(AF_INET, &in6.s6_addr[12], source, INET6_ADDRSTRLEN);
+			return;
+		}
+		memset(&in6.s6_addr[8], 0, 8);
+		inet_ntop(AF_INET6, &in6, source, INET6_ADDRSTRLEN);
+		return;
+	}
+	snprintf(source, INET6_ADDRSTRLEN, "%s", address);
+}
+
 /* Binary safe base64 encoding of len bytes of src into a newly allocated
  * NUL terminated string. */
 char *bin2base64(const uchar *src, const size_t len)

@@ -382,8 +382,8 @@ Downstream miners on ckproxy remain Stratum V1.
 ### Pool / solo (ckpool server listen)
 
 `"sv2url"` : Bind address(es) for SV2 Mining Protocol clients. Same form as
-serverurl (string or array). Default port 3336 if no port is given. Pool and
-btcsolo only; ignored in proxy, passthrough, node, redirector and userproxy.
+serverurl (string or array). Default port 3336 if no port is given. Pool,
+btcsolo and passthrough only; ignored in proxy, node, redirector and userproxy.
 
 `"sv2jdurl"` : Bind address(es) for SV2 Job Declaration (JDS). Same form as
 sv2url. Default port 3337. Pools that offer job declaration advertise this
@@ -397,6 +397,17 @@ connect URL.
 
 `"sv2_static_key"` : Path to the server static Noise key. Defaults to
 `<sockdir>/<name>/sv2_static.key` when unset and SV2 listen is enabled.
+
+`"sv2_max_channels"` : Maximum number of SV2 mining channels the pool will have
+open at once. Default 4096.
+
+`"sv2_max_source_channels"` : Maximum number of SV2 mining channels any one
+source can have open at once across all of its connections, so that no one
+source can use all of them. A source is an IPv4 address, or an IPv6 /64, and is
+the miner's own rather than the passthrough's for those connecting through one.
+Raise this if you expect a large farm or proxy to connect from a single address.
+Default is an eighth of sv2_max_channels or 256, whichever is larger, making it
+512 by default. Each connection is limited to 256 regardless.
 
 The default sockdir is `/tmp`, so without explicit paths the keys live under
 `/tmp/<name>/` and are lost on reboot — the pool then generates new keys and

@@ -11,6 +11,7 @@
 
 #include <sys/epoll.h>
 #include <sys/socket.h>
+#include <ctype.h>
 #include <math.h>
 #include <string.h>
 #include <unistd.h>
@@ -250,6 +251,10 @@ struct generator_data {
 	server_instance_t *current_si; // Current server instance
 
 	proxy_instance_t *current_proxy;
+
+	/* Addresses bitcoind has validated, oldest first */
+	mutex_t addr_lock;
+	struct valid_addr *valid_addrs;
 };
 
 typedef struct generator_data gdata_t;
@@ -1030,22 +1035,107 @@ bool generator_alive(void)
 	return gdata && gdata->current_si;
 }
 
+#define VALID_ADDRS_MAX	16384
+#define MAX_ADDR_LEN	90
+
+/* An address's validity never changes so once bitcoind has accepted one there
+ * is no need to ask again. Refusals aren't kept: they can't be told apart from
+ * bitcoind not answering, and there's no end of different invalid ones. */
+struct valid_addr {
+	UT_hash_handle hh;
+	bool script;
+	bool segwit;
+	char addr[MAX_ADDR_LEN + 1];
+};
+
+/* Cheap local filter for usernames that cannot be any bitcoin address on any
+ * network, base58 or bech32, to spare bitcoind a validateaddress call. */
+static bool address_plausible(const char *addr)
+{
+	size_t len, i;
+
+	if (unlikely(!addr))
+		return false;
+	len = strlen(addr);
+	if (len < 25 || len > MAX_ADDR_LEN)
+		return false;
+	for (i = 0; i < len; i++) {
+		if (!isalnum((unsigned char)addr[i]))
+			return false;
+	}
+	return true;
+}
+
+static bool find_valid_addr(gdata_t *gdata, const char *addr, bool *script, bool *segwit)
+{
+	struct valid_addr *va;
+
+	mutex_lock(&gdata->addr_lock);
+	HASH_FIND_STR(gdata->valid_addrs, addr, va);
+	if (va) {
+		*script = va->script;
+		*segwit = va->segwit;
+	}
+	mutex_unlock(&gdata->addr_lock);
+
+	return va != NULL;
+}
+
+static void add_valid_addr(gdata_t *gdata, const char *addr, const bool script,
+			   const bool segwit)
+{
+	struct valid_addr *va, *old = NULL;
+
+	mutex_lock(&gdata->addr_lock);
+	/* Another thread may have checked the same address */
+	HASH_FIND_STR(gdata->valid_addrs, addr, va);
+	if (!va) {
+		if (HASH_COUNT(gdata->valid_addrs) >= VALID_ADDRS_MAX) {
+			old = gdata->valid_addrs;
+			HASH_DEL(gdata->valid_addrs, old);
+		}
+		va = ckzalloc(sizeof(struct valid_addr));
+		va->script = script;
+		va->segwit = segwit;
+		snprintf(va->addr, sizeof(va->addr), "%s", addr);
+		HASH_ADD_STR(gdata->valid_addrs, addr, va);
+	}
+	mutex_unlock(&gdata->addr_lock);
+
+	dealloc(old);
+}
+
+/* Can generator_checkaddr() answer for addr without asking bitcoind? */
+bool generator_addr_resolved(const char *addr)
+{
+	bool script, segwit;
+
+	return !address_plausible(addr) ||
+	       find_valid_addr(ckpool.gdata, addr, &script, &segwit);
+}
+
+/* May block on bitcoind unless generator_addr_resolved() */
 bool generator_checkaddr(const char *addr, bool *script, bool *segwit)
 {
 	gdata_t *gdata = ckpool.gdata;
+	bool is_script = false, is_segwit = false;
 	server_instance_t *si;
-	int ret = false;
-	connsock_t *cs;
 
+	if (!address_plausible(addr))
+		return false;
+	if (find_valid_addr(gdata, addr, script, segwit))
+		return true;
 	si = gdata->current_si;
 	if (unlikely(!si)) {
 		LOGWARNING("No live current server in generator_checkaddr");
-		goto out;
+		return false;
 	}
-	cs = &si->cs;
-	ret = validate_address(cs, addr, script, segwit);
-out:
-	return ret;
+	if (!validate_address(&si->addrcs, addr, &is_script, &is_segwit))
+		return false;
+	add_valid_addr(gdata, addr, is_script, is_segwit);
+	*script = is_script;
+	*segwit = is_segwit;
+	return true;
 }
 
 char *generator_checktxn(const char *txn)
@@ -5769,6 +5859,24 @@ static void *server_watchdog(void __maybe_unused *arg)
 	return NULL;
 }
 
+/* Unlike cs, none of this changes after startup, so it can be used at any
+ * time without racing with server_alive(). */
+static void setup_addrcs(server_instance_t *si)
+{
+	connsock_t *cs = &si->addrcs;
+	char *userpass;
+
+	cksem_init(&cs->sem);
+	cksem_post(&cs->sem);
+	if (!extract_sockaddr(si->url, &cs->url, &cs->port)) {
+		LOGWARNING("Failed to extract address from %s", si->url);
+		return;
+	}
+	ASPRINTF(&userpass, "%s:%s", si->auth, si->pass);
+	cs->auth = http_base64(userpass);
+	dealloc(userpass);
+}
+
 static void setup_servers(void)
 {
 	pthread_t pth_watchdog;
@@ -5789,6 +5897,7 @@ static void setup_servers(void)
 		cs = &si->cs;
 		cksem_init(&cs->sem);
 		cksem_post(&cs->sem);
+		setup_addrcs(si);
 	}
 
 	create_pthread(&pth_watchdog, server_watchdog, NULL);
@@ -5905,6 +6014,7 @@ void *generator(void *arg)
 	rename_proc(pi->processname);
 	LOGWARNING("%s generator starting", ckpool.name);
 	gdata = ckzalloc(sizeof(gdata_t));
+	mutex_init(&gdata->addr_lock);
 	ckpool.gdata = gdata;
 
 	if (ckpool.proxy) {

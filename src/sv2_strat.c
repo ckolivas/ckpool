@@ -34,15 +34,32 @@
 #define SV2_FIRST_CHANNEL_ID	2
 /* Post-handshake admission limits, independent of socket send queues. */
 #define SV2_MAX_CHANNELS_CLIENT	256
-#define SV2_MAX_CHANNELS_GLOBAL	4096
+#define SV2_MAX_CHANNELS_GLOBAL	4096	/* Default for sv2_max_channels */
+/* Channel opens waiting for bitcoind to validate an address. A source can have
+ * as many as a connection can have channels, so a proxy can open all of its
+ * channels at once. */
+#define SV2_MAX_DEFERRED_SOURCE	SV2_MAX_CHANNELS_CLIENT
+#define SV2_MAX_DEFERRED_GLOBAL	4096
+/* More than the largest open message, whose identity is at most 255 bytes */
+#define SV2_MAX_OPEN_PAYLOAD	512
 #define SV2_MAX_SHARES_CLIENT	256
 #define SV2_MAX_SHARES_GLOBAL	8192
 #define SV2_MAX_SHARE_BYTES_CLIENT (4u << 20)
 #define SV2_MAX_SHARE_BYTES_GLOBAL (64u << 20)
 
+/* What one source address, see address_source(), is using across all of its
+ * connections. Only exists while it is using something. */
+struct sv2_source {
+	UT_hash_handle hh;
+	char addr[INET6_ADDRSTRLEN];
+	unsigned int channels;
+	unsigned int deferred;
+};
+
 struct sv2_client {
 	UT_hash_handle hh;
 	int64_t client_id;
+	unsigned int channels; /* Open and being opened */
 	unsigned int queued_shares;
 	size_t queued_share_bytes;
 	bool setup_ok;
@@ -144,6 +161,7 @@ struct sv2_channel {
 	struct sv2_chan_key key;	/* HASH key (memset padding when set) */
 	int64_t client_id;
 	uint32_t channel_id;
+	struct sv2_source *source;	/* charged for this channel */
 	int64_t instance_id;	/* stratum_instance for accounting */
 	bool standard;
 	char user_identity[SV2_MAX_STR_LEN + 1];
@@ -176,6 +194,10 @@ struct sv2_channel {
 static unsigned int sv2_queued_shares;
 static size_t sv2_queued_share_bytes;
 static struct sv2_client *sv2_clients;
+static struct sv2_source *sv2_sources;
+/* Channels open and being opened, and opens waiting on bitcoind */
+static unsigned int sv2_channel_slots;
+static unsigned int sv2_deferred_opens;
 static struct sv2_channel *sv2_channels;
 static mutex_t sv2_lock;
 static pthread_once_t sv2_lock_once = PTHREAD_ONCE_INIT;
@@ -417,26 +439,117 @@ static void client_put(struct sv2_client *c)
 	mutex_unlock(&sv2_lock);
 }
 
-/* Zero marks exhaustion: never wrap into group IDs or reuse channel IDs. */
-static uint32_t alloc_channel_id(struct sv2_client *c)
+static unsigned int max_channels(void)
 {
-	struct sv2_channel *ch, *tmp;
-	unsigned int count = 0;
+	return ckpool.sv2_max_channels > 0 ? ckpool.sv2_max_channels : SV2_MAX_CHANNELS_GLOBAL;
+}
+
+/* Without this, a handful of connections from one source could use every
+ * channel. There's deliberately no limit per account as nothing proves who an
+ * account belongs to, so anyone could use up someone else's. By default, at
+ * least one connection can have all of its channels. */
+static unsigned int max_source_channels(void)
+{
+	unsigned int share = max_channels() / 8;
+
+	if (ckpool.sv2_max_source_channels > 0)
+		return ckpool.sv2_max_source_channels;
+	return share > SV2_MAX_CHANNELS_CLIENT ? share : SV2_MAX_CHANNELS_CLIENT;
+}
+
+/* Caller holds sv2_lock. Follow with source_put_locked() once anything taken
+ * from it has been given back, or if nothing was taken. */
+static struct sv2_source *source_get_locked(const struct sv2_client *c)
+{
+	char addr[INET6_ADDRSTRLEN];
+	struct sv2_source *source;
+
+	address_source(addr, c->address);
+	HASH_FIND_STR(sv2_sources, addr, source);
+	if (!source) {
+		source = ckzalloc(sizeof(*source));
+		snprintf(source->addr, sizeof(source->addr), "%s", addr);
+		HASH_ADD_STR(sv2_sources, addr, source);
+	}
+	return source;
+}
+
+/* Caller holds sv2_lock. Forget a source that is no longer using anything. */
+static void source_put_locked(struct sv2_source *source)
+{
+	if (source->channels || source->deferred)
+		return;
+	HASH_DEL(sv2_sources, source);
+	dealloc(source);
+}
+
+/*
+ * Reserve a channel and return its ID. This has to happen before opening its
+ * session, which can take a long time, or opens in progress at the same time
+ * could exceed the limits between them. The reservation belongs to the channel
+ * once it is hashed, until then undo it with release_channel().
+ * Zero marks exhaustion: never wrap into group IDs or reuse channel IDs.
+ */
+static uint32_t reserve_channel(struct sv2_client *c, struct sv2_source **sourcep)
+{
+	struct sv2_source *source;
+	const char *limit = NULL;
 	uint32_t id = 0;
 
 	ensure_lock();
 	mutex_lock(&sv2_lock);
-	HASH_ITER(hh, sv2_channels, ch, tmp) {
-		if (ch->client_id == c->client_id)
-			count++;
+	source = source_get_locked(c);
+	if (c->channels >= SV2_MAX_CHANNELS_CLIENT)
+		limit = "connection";
+	else if (source->channels >= max_source_channels())
+		limit = "source";
+	else if (sv2_channel_slots >= max_channels())
+		limit = "pool";
+	else if ((id = c->next_channel_id)) {
+		c->next_channel_id++;
+		c->channels++;
+		source->channels++;
+		sv2_channel_slots++;
+		*sourcep = source;
 	}
-	if (count < SV2_MAX_CHANNELS_CLIENT && HASH_COUNT(sv2_channels) < SV2_MAX_CHANNELS_GLOBAL) {
-		id = c->next_channel_id;
-		if (id)
-			c->next_channel_id++;
-	}
+	source_put_locked(source);
 	mutex_unlock(&sv2_lock);
+
+	if (unlikely(limit)) {
+		LOGINFO("SV2 client %"PRId64" %s refused a channel by the %s limit",
+			c->client_id, c->address, limit);
+	}
 	return id;
+}
+
+/* Caller holds sv2_lock. c is NULL if it has already been dropped. */
+static void release_channel_locked(struct sv2_client *c, struct sv2_source *source)
+{
+	if (c)
+		c->channels--;
+	sv2_channel_slots--;
+	source->channels--;
+	source_put_locked(source);
+}
+
+static void release_channel(struct sv2_client *c, struct sv2_source *source)
+{
+	mutex_lock(&sv2_lock);
+	release_channel_locked(c, source);
+	mutex_unlock(&sv2_lock);
+}
+
+/* Caller holds sv2_lock and still has to drop the table's ref. Channels are
+ * only ever hashed while their client is, so any client with this id now is
+ * the one it was reserved for. */
+static void channel_unhash_locked(struct sv2_channel *ch)
+{
+	struct sv2_client *c;
+
+	HASH_DEL(sv2_channels, ch);
+	HASH_FIND_I64(sv2_clients, &ch->client_id, c);
+	release_channel_locked(c, ch->source);
+	ch->source = NULL;
 }
 
 bool sv2_strat_drop_client(int64_t client_id)
@@ -466,7 +579,7 @@ bool sv2_strat_drop_client(int64_t client_id)
 				iids = ckrealloc(iids, (niids + 1) * sizeof(*iids));
 				iids[niids++] = ch->instance_id;
 			}
-			HASH_DEL(sv2_channels, ch);
+			channel_unhash_locked(ch);
 			dead = channel_unref_locked(ch);
 			if (dead) {
 				to_free = ckrealloc(to_free,
@@ -527,7 +640,7 @@ void sv2_strat_drop_all(void)
 			iids = ckrealloc(iids, (niids + 1) * sizeof(*iids));
 			iids[niids++] = ch->instance_id;
 		}
-		HASH_DEL(sv2_channels, ch);
+		channel_unhash_locked(ch);
 		dead = channel_unref_locked(ch);
 		if (dead) {
 			to_free = ckrealloc(to_free, (nfree + 1) * sizeof(*to_free));
@@ -1096,6 +1209,7 @@ static uint8_t *handle_open_standard(struct sv2_client *c, const uint8_t *payloa
 	size_t plen = 0;
 	uint32_t ch_id;
 	double diff, floor, open_diff;
+	struct sv2_source *source;
 	int64_t instance_id = 0;
 
 	if (!c->setup_ok)
@@ -1121,7 +1235,7 @@ static uint8_t *handle_open_standard(struct sv2_client *c, const uint8_t *payloa
 
 	floor = server_diff_floor(c->server);
 	choose_channel_diff(o.nominal_hash_rate, o.max_target, floor, &diff);
-	ch_id = alloc_channel_id(c);
+	ch_id = reserve_channel(c, &source);
 	if (!ch_id) {
 		memset(&err, 0, sizeof(err));
 		err.request_id = o.request_id;
@@ -1134,6 +1248,7 @@ static uint8_t *handle_open_standard(struct sv2_client *c, const uint8_t *payloa
 	ch = ckzalloc(sizeof(*ch));
 	ch->client_id = c->client_id;
 	ch->channel_id = ch_id;
+	ch->source = source;
 	ch->min_diff = floor;
 	ch->standard = true;
 	ch->diff = diff;
@@ -1147,6 +1262,7 @@ static uint8_t *handle_open_standard(struct sv2_client *c, const uint8_t *payloa
 	if (!stratifier_sv2_open_session(c->client_id, ch_id, o.user_identity,
 					 c->address, c->server, ch->enonce1,
 					 ch->enonce1_len, diff, &instance_id)) {
+		release_channel(c, source);
 		dealloc(ch);
 		memset(&err, 0, sizeof(err));
 		err.request_id = o.request_id;
@@ -1166,6 +1282,7 @@ static uint8_t *handle_open_standard(struct sv2_client *c, const uint8_t *payloa
 	ensure_lock();
 	mutex_lock(&sv2_lock);
 	if (!client_live_locked(c)) {
+		release_channel_locked(c, source);
 		mutex_unlock(&sv2_lock);
 		stratifier_sv2_close_session(instance_id);
 		mutex_destroy(&ch->publish_lock);
@@ -1190,7 +1307,7 @@ static uint8_t *handle_open_standard(struct sv2_client *c, const uint8_t *payloa
 
 		ensure_lock();
 		mutex_lock(&sv2_lock);
-		HASH_DEL(sv2_channels, ch);
+		channel_unhash_locked(ch);
 		/* Drop table + handler pins; free after unlock. */
 		(void)channel_unref_locked(ch);
 		dead = channel_unref_locked(ch);
@@ -1501,6 +1618,7 @@ static uint8_t *handle_open_extended(struct sv2_client *c, const uint8_t *payloa
 	size_t plen = 0;
 	uint32_t ch_id;
 	double diff, floor, open_diff;
+	struct sv2_source *source;
 	int64_t instance_id = 0;
 	uint16_t en2;
 
@@ -1553,7 +1671,7 @@ static uint8_t *handle_open_extended(struct sv2_client *c, const uint8_t *payloa
 	}
 	/* Give full pool enonce2 space when client min is smaller (more headroom). */
 
-	ch_id = alloc_channel_id(c);
+	ch_id = reserve_channel(c, &source);
 	if (!ch_id) {
 		memset(&err, 0, sizeof(err));
 		err.request_id = o.request_id;
@@ -1566,6 +1684,7 @@ static uint8_t *handle_open_extended(struct sv2_client *c, const uint8_t *payloa
 	ch = ckzalloc(sizeof(*ch));
 	ch->client_id = c->client_id;
 	ch->channel_id = ch_id;
+	ch->source = source;
 	ch->min_diff = floor;
 	ch->standard = false;
 	ch->diff = diff;
@@ -1579,6 +1698,7 @@ static uint8_t *handle_open_extended(struct sv2_client *c, const uint8_t *payloa
 	if (!stratifier_sv2_open_session(c->client_id, ch_id, o.user_identity,
 					 c->address, c->server, ch->enonce1,
 					 ch->enonce1_len, diff, &instance_id)) {
+		release_channel(c, source);
 		dealloc(ch);
 		memset(&err, 0, sizeof(err));
 		err.request_id = o.request_id;
@@ -1595,6 +1715,7 @@ static uint8_t *handle_open_extended(struct sv2_client *c, const uint8_t *payloa
 	ensure_lock();
 	mutex_lock(&sv2_lock);
 	if (!client_live_locked(c)) {
+		release_channel_locked(c, source);
 		mutex_unlock(&sv2_lock);
 		stratifier_sv2_close_session(instance_id);
 		mutex_destroy(&ch->publish_lock);
@@ -1620,7 +1741,7 @@ static uint8_t *handle_open_extended(struct sv2_client *c, const uint8_t *payloa
 
 		ensure_lock();
 		mutex_lock(&sv2_lock);
-		HASH_DEL(sv2_channels, ch);
+		channel_unhash_locked(ch);
 		(void)channel_unref_locked(ch);
 		dead = channel_unref_locked(ch);
 		mutex_unlock(&sv2_lock);
@@ -2083,9 +2204,13 @@ void sv2_strat_note_client(int64_t client_id, const char *address, int server)
 
 	if (!c)
 		return;
-	if (address)
+	/* Set once, as opens being handled elsewhere may be using them */
+	mutex_lock(&sv2_lock);
+	if (address && !c->address[0]) {
 		snprintf(c->address, sizeof(c->address), "%s", address);
-	c->server = server;
+		c->server = server;
+	}
+	mutex_unlock(&sv2_lock);
 	client_put(c);
 }
 
@@ -2171,7 +2296,7 @@ static void close_channels(int64_t client_id, uint32_t channel_id)
 			iids = ckrealloc(iids, (niids + 1) * sizeof(*iids));
 			iids[niids++] = ch->instance_id;
 		}
-		HASH_DEL(sv2_channels, ch);
+		channel_unhash_locked(ch);
 		dead = channel_unref_locked(ch);
 		if (dead) {
 			to_free = ckrealloc(to_free, (nfree + 1) * sizeof(*to_free));
@@ -2185,6 +2310,140 @@ static void close_channels(int64_t client_id, uint32_t channel_id)
 	for (i = 0; i < niids; i++)
 		stratifier_sv2_close_session(iids[i]);
 	dealloc(iids);
+}
+
+static uint8_t *handle_open(struct sv2_client *c, uint8_t msg_type,
+			    const uint8_t *payload, uint32_t len, size_t *replylen)
+{
+	if (msg_type == SV2_MSG_OPEN_STANDARD_MINING_CHANNEL)
+		return handle_open_standard(c, payload, len, replylen);
+	return handle_open_extended(c, payload, len, replylen);
+}
+
+/* A channel open that has to wait for bitcoind to validate its address */
+struct sv2_deferred_open {
+	struct sv2_client *c; /* Holds a ref */
+	struct sv2_source *source; /* Charged for this */
+	uint8_t msg_type;
+	uint32_t len;
+	uint8_t payload[];
+};
+
+static ckmsgq_t *sv2_openq;
+static pthread_once_t sv2_openq_once = PTHREAD_ONCE_INIT;
+
+static void deferred_open_process(struct sv2_deferred_open *d)
+{
+	struct sv2_client *c = d->c;
+	uint8_t *reply = NULL;
+	size_t replylen = 0;
+	bool live;
+
+	mutex_lock(&sv2_lock);
+	live = client_live_locked(c);
+	mutex_unlock(&sv2_lock);
+	/* The client may have left while this was queued. If it leaves from
+	 * here on, the open handler checks again before adding the channel. */
+	if (live)
+		reply = handle_open(c, d->msg_type, d->payload, d->len, &replylen);
+	if (reply && replylen)
+		connector_sv2_send_plain(c->client_id, reply, replylen);
+	else
+		dealloc(reply);
+
+	mutex_lock(&sv2_lock);
+	sv2_deferred_opens--;
+	d->source->deferred--;
+	source_put_locked(d->source);
+	client_unref_locked(c);
+	mutex_unlock(&sv2_lock);
+	dealloc(d);
+}
+
+/* One thread, as bitcoind validates one address at a time for us anyway */
+static void sv2_openq_init(void)
+{
+	sv2_openq = create_ckmsgq("sv2open", (const void *)deferred_open_process);
+}
+
+/*
+ * Opening a channel for an account we don't know yet means asking bitcoind to
+ * validate its address, which can block for up to RPC_TIMEOUT. The threads
+ * frames are handled on also read from every other client, SV1 included, so
+ * open those on a thread of their own. Accounts we do know are opened straight
+ * away and so never wait behind ones we don't. This can let an open overtake an
+ * earlier one, which is why they carry a request_id. Returns false if the open
+ * doesn't need to wait, otherwise any reply to send now is in *reply.
+ */
+static bool defer_open(struct sv2_client *c, uint8_t msg_type, const uint8_t *payload,
+		       uint32_t len, uint8_t **reply, size_t *replylen)
+{
+	struct sv2_open_standard_channel std;
+	struct sv2_open_extended_channel ext;
+	struct sv2_open_channel_error err;
+	struct sv2_deferred_open *d;
+	struct sv2_source *source;
+	const char *identity;
+	uint8_t pbuf[128];
+	size_t plen = 0;
+	uint32_t request_id;
+	bool full;
+
+	/* Anything that will be refused regardless doesn't need to wait */
+	if (!c->setup_ok)
+		return false;
+	if (msg_type == SV2_MSG_OPEN_STANDARD_MINING_CHANNEL) {
+		if (!sv2_decode_open_standard_channel(payload, len, &std))
+			return false;
+		identity = std.user_identity;
+		request_id = std.request_id;
+	} else {
+		if ((c->flags & SV2_FLAG_REQUIRES_STANDARD_JOBS) ||
+		    !sv2_decode_open_extended_channel(payload, len, &ext))
+			return false;
+		identity = ext.user_identity;
+		request_id = ext.request_id;
+	}
+	if (workername_error(identity) || stratifier_sv2_identity_resolved(identity))
+		return false;
+
+	/* It has been decoded so anything past the largest message is junk */
+	if (len > SV2_MAX_OPEN_PAYLOAD)
+		len = SV2_MAX_OPEN_PAYLOAD;
+	pthread_once(&sv2_openq_once, sv2_openq_init);
+
+	mutex_lock(&sv2_lock);
+	source = source_get_locked(c);
+	full = source->deferred >= SV2_MAX_DEFERRED_SOURCE ||
+	       sv2_deferred_opens >= SV2_MAX_DEFERRED_GLOBAL;
+	if (!full) {
+		source->deferred++;
+		sv2_deferred_opens++;
+		c->refs++;
+	}
+	source_put_locked(source);
+	mutex_unlock(&sv2_lock);
+
+	if (unlikely(full)) {
+		LOGINFO("SV2 client %"PRId64" %s refused a channel, too many waiting on address checks",
+			c->client_id, c->address);
+		memset(&err, 0, sizeof(err));
+		err.request_id = request_id;
+		snprintf(err.error_code, sizeof(err.error_code), "channel-limit-reached");
+		if (sv2_encode_open_channel_error(pbuf, sizeof(pbuf), &plen, &err))
+			*reply = reply_frame(SV2_MSG_OPEN_MINING_CHANNEL_ERROR, false,
+					     pbuf, plen, replylen);
+		return true;
+	}
+
+	d = ckalloc(sizeof(*d) + len);
+	d->c = c;
+	d->source = source;
+	d->msg_type = msg_type;
+	d->len = len;
+	memcpy(d->payload, payload, len);
+	ckmsgq_add(sv2_openq, d);
+	return true;
 }
 
 uint8_t *sv2_strat_handle_frame(int64_t client_id, const uint8_t *frame,
@@ -2222,10 +2481,9 @@ uint8_t *sv2_strat_handle_frame(int64_t client_id, const uint8_t *frame,
 		ret = handle_setup(c, payload, plen, replylen);
 		break;
 	case SV2_MSG_OPEN_STANDARD_MINING_CHANNEL:
-		ret = handle_open_standard(c, payload, plen, replylen);
-		break;
 	case SV2_MSG_OPEN_EXTENDED_MINING_CHANNEL:
-		ret = handle_open_extended(c, payload, plen, replylen);
+		if (!defer_open(c, fr.msg_type, payload, plen, &ret, replylen))
+			ret = handle_open(c, fr.msg_type, payload, plen, replylen);
 		break;
 	case SV2_MSG_SUBMIT_SHARES_STANDARD:
 		ret = handle_submit_standard(c, payload, plen, replylen);

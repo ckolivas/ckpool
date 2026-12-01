@@ -1829,6 +1829,9 @@ static void parse_config(void)
 	}
 	yyjson_obj_get_string(&ckpool.sv2_authority_key, json_conf, "sv2_authority_key");
 	yyjson_obj_get_string(&ckpool.sv2_static_key, json_conf, "sv2_static_key");
+	yyjson_obj_get_int(&ckpool.sv2_max_channels, json_conf, "sv2_max_channels");
+	yyjson_obj_get_int(&ckpool.sv2_max_source_channels, json_conf,
+			   "sv2_max_source_channels");
 	/*
 	 * SV2 *server* listen (sv2url / sv2jdurl) is pool or btcsolo only.
 	 * Proxy, userproxy, passthrough, node, and redirector all set
@@ -2079,6 +2082,9 @@ static void report_config(void)
 	if (ckpool.sv2urls || ckpool.sv2jdurls) {
 		printf("sv2_authority_key = %s\n", ckpool.sv2_authority_key);
 		printf("sv2_static_key = %s\n", ckpool.sv2_static_key);
+		/* 0 = default */
+		printf("sv2_max_channels = %d\n", ckpool.sv2_max_channels);
+		printf("sv2_max_source_channels = %d\n", ckpool.sv2_max_source_channels);
 	}
 #endif
 	printf("upstream = %s\n", ckpool.upstream ? ckpool.upstream : "(none)");

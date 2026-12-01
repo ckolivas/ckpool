@@ -30,7 +30,7 @@ struct opened_channel {
 };
 
 static struct opened_channel opened;
-static unsigned int success_count, sessions, session_open_calls;
+static unsigned int success_count, sessions, session_open_calls, open_errors;
 static int64_t expected_client;
 static uint32_t expected_request;
 static void *queued_share;
@@ -82,6 +82,11 @@ void connector_sv2_send_plain(int64_t client_id, uint8_t *plain, size_t plainlen
 		free(plain);
 		return;
 	}
+	if (frame.msg_type == SV2_MSG_OPEN_MINING_CHANNEL_ERROR) {
+		open_errors++;
+		free(plain);
+		return;
+	}
 	require(frame.msg_type == SV2_MSG_OPEN_STANDARD_MINING_CHANNEL_SUCCESS ||
 		frame.msg_type == SV2_MSG_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS,
 		"expected Open.Success");
@@ -99,7 +104,45 @@ void connector_sv2_send_plain(int64_t client_id, uint8_t *plain, size_t plainlen
 	free(plain);
 }
 
-static bool drop_during_open;
+static bool drop_during_open, fail_open;
+static bool identity_resolved = true;
+/* Queued work is only run when a test asks for it */
+static struct {
+	void (*func)(void *);
+	void *data[SV2_MAX_DEFERRED_GLOBAL + 1];
+	unsigned int count;
+} test_queue;
+
+ckmsgq_t *create_ckmsgq(const char __maybe_unused *name, const void *func)
+{
+	static ckmsgq_t queue;
+
+	test_queue.func = (void (*)(void *))func;
+	return &queue;
+}
+
+bool _ckmsgq_add(ckmsgq_t __maybe_unused *ckmsgq, void *data, bool __maybe_unused head,
+		const char __maybe_unused *file, const char __maybe_unused *func,
+		const int __maybe_unused line)
+{
+	require(test_queue.count < SV2_MAX_DEFERRED_GLOBAL, "queue stays bounded");
+	test_queue.data[test_queue.count++] = data;
+	return true;
+}
+
+static void run_queue(void)
+{
+	unsigned int i, count = test_queue.count;
+
+	test_queue.count = 0;
+	for (i = 0; i < count; i++)
+		test_queue.func(test_queue.data[i]);
+}
+
+bool stratifier_sv2_identity_resolved(const char __maybe_unused *user_identity)
+{
+	return identity_resolved;
+}
 
 bool stratifier_sv2_open_session(int64_t __maybe_unused connector_id,
 		uint32_t __maybe_unused channel_id, const char __maybe_unused *user_identity,
@@ -108,6 +151,8 @@ bool stratifier_sv2_open_session(int64_t __maybe_unused connector_id,
 		double __maybe_unused diff, int64_t *out_instance_id)
 {
 	session_open_calls++;
+	if (fail_open)
+		return false;
 	*out_instance_id = ++sessions;
 	if (drop_during_open)
 		sv2_strat_drop_client(connector_id);
@@ -362,8 +407,16 @@ static void check_custom_validation(void)
 	custom_test = false;
 }
 
+/* Anything left over here would eventually lock out all SV2 clients */
+static void require_nothing_used(void)
+{
+	require(!sv2_channels && !sv2_channel_slots && !sv2_sources && !sv2_deferred_opens &&
+		!sessions, "everything used was given back");
+}
+
 static void check_admission_limits(void)
 {
+	struct sv2_source *source;
 	struct sv2_client *c;
 	unsigned int i;
 
@@ -387,9 +440,195 @@ static void check_admission_limits(void)
 	for (i = 0; i < SV2_MAX_CHANNELS_CLIENT / 8; i++)
 		check_connection(1, true);
 	c = client_get(1, false);
-	require(!alloc_channel_id(c), "channel admission cap");
+	require(c->channels == SV2_MAX_CHANNELS_CLIENT && !reserve_channel(c, &source),
+		"channel admission cap");
 	client_put(c);
 	sv2_strat_drop_all();
+	require_nothing_used();
+}
+
+static void setup_client(int64_t id, const char *address)
+{
+	struct sv2_setup_connection setup = { .min_version = 2, .max_version = 2 };
+	uint8_t payload[512];
+	size_t len;
+
+	expected_client = id;
+	sv2_strat_note_client(id, address, 0);
+	require(sv2_encode_setup_connection(payload, sizeof(payload), &len, &setup),
+		"encode setup");
+	send_request(SV2_MSG_SETUP_CONNECTION, payload, len, true);
+}
+
+enum open_result { OPENED, REFUSED, WAITING };
+
+/* Open a channel and report what happened to it straight away. junk is how
+ * many bytes to add to the end of the message. */
+static enum open_result open_channel(int64_t id, bool extended, unsigned int junk)
+{
+	unsigned int before = success_count, queued = test_queue.count;
+	uint8_t *payload = ckzalloc(512 + junk), target[32], *p = payload, *frame, *reply;
+	struct sv2_frame header;
+	size_t framelen, replylen;
+
+	expected_client = id;
+	expected_request = 1;
+	memset(target, 0xff, sizeof(target));
+	sv2_write_u32(&p, 1);
+	sv2_write_str0_255(&p, "worker");
+	sv2_write_f32(&p, 0);
+	sv2_write_u256(&p, target);
+	if (extended)
+		sv2_write_u16(&p, 0);
+	require(sv2_build_frame(0, extended ? SV2_MSG_OPEN_EXTENDED_MINING_CHANNEL :
+				SV2_MSG_OPEN_STANDARD_MINING_CHANNEL, payload,
+				p - payload + junk, &frame, &framelen), "open frame");
+	reply = sv2_strat_handle_frame(id, frame, framelen, &replylen);
+	free(payload);
+	free(frame);
+	if (reply) {
+		require(sv2_decode_header(reply, replylen, &header) &&
+			header.msg_type == SV2_MSG_OPEN_MINING_CHANNEL_ERROR &&
+			success_count == before && test_queue.count == queued,
+			"refused open only replies with an error");
+		free(reply);
+		return REFUSED;
+	}
+	if (success_count == before + 1)
+		return OPENED;
+	require(success_count == before && test_queue.count == queued + 1, "open is waiting");
+	return WAITING;
+}
+
+static void check_source_limits(void)
+{
+	unsigned int i;
+
+	/* One source can't get past its limit with more connections */
+	ckpool.sv2_max_source_channels = 6;
+	setup_client(1, "192.0.2.1");
+	setup_client(2, "::ffff:192.0.2.1");
+	setup_client(3, "192.0.2.2");
+	for (i = 0; i < 6; i++)
+		require(open_channel(1 + i % 2, i & 2, 0) == OPENED, "source within its limit");
+	require(open_channel(1, false, 0) == REFUSED && open_channel(2, true, 0) == REFUSED,
+		"source limit covers all of its connections");
+	require(open_channel(3, true, 0) == OPENED, "another source isn't affected");
+	close_channels(2, SV2_FIRST_CHANNEL_ID);
+	require(open_channel(1, true, 0) == OPENED && open_channel(1, true, 0) == REFUSED,
+		"closing a channel makes room for one more");
+	sv2_strat_drop_client(1);
+	setup_client(4, "192.0.2.1");
+	require(open_channel(4, false, 0) == OPENED, "disconnecting makes room");
+	sv2_strat_drop_all();
+	require_nothing_used();
+
+	/* A source limited by its /64 */
+	ckpool.sv2_max_source_channels = 1;
+	setup_client(1, "2001:db8::1");
+	setup_client(2, "2001:db8::2");
+	setup_client(3, "2001:db8:0:1::1");
+	require(open_channel(1, false, 0) == OPENED && open_channel(2, false, 0) == REFUSED &&
+		open_channel(3, false, 0) == OPENED, "IPv6 sources are a /64");
+	sv2_strat_drop_all();
+	require_nothing_used();
+
+	/* Pool limit, then every way an open can fail has to give back its slot */
+	ckpool.sv2_max_source_channels = 0;
+	ckpool.sv2_max_channels = 2;
+	setup_client(1, "192.0.2.1");
+	setup_client(2, "192.0.2.2");
+	fail_open = true;
+	for (i = 0; i < 4; i++)
+		require(open_channel(1, i & 1, 0) == REFUSED, "failed session refuses the channel");
+	fail_open = false;
+	require(open_channel(1, false, 0) == OPENED && open_channel(2, true, 0) == OPENED &&
+		open_channel(1, true, 0) == REFUSED, "configured pool limit");
+	sv2_strat_drop_all();
+	require_nothing_used();
+	ckpool.sv2_max_channels = 0;
+	require(max_channels() == 4096 && max_source_channels() == 512, "default limits");
+	ckpool.sv2_max_channels = 100;
+	require(max_source_channels() == SV2_MAX_CHANNELS_CLIENT,
+		"by default a source can use all of one connection");
+	ckpool.sv2_max_channels = 0;
+}
+
+static void check_deferred_opens(void)
+{
+	unsigned int i, calls;
+
+	setup_client(1, "192.0.2.1");
+	identity_resolved = false;
+	for (i = 0; i < 2; i++) {
+		calls = session_open_calls;
+		/* A message padded with junk must not all be kept */
+		require(open_channel(1, i, 100000) == WAITING && session_open_calls == calls,
+			"unknown account doesn't open on the event thread");
+		require(((struct sv2_deferred_open *)test_queue.data[0])->len == SV2_MAX_OPEN_PAYLOAD,
+			"queued open is bounded");
+		run_queue();
+		require(session_open_calls == calls + 1, "queued open is handled");
+	}
+	require(sv2_channel_slots == 2 && !sv2_deferred_opens, "queued opens succeed");
+
+	/* Known accounts don't wait behind it */
+	require(open_channel(1, false, 0) == WAITING, "unknown account waits");
+	identity_resolved = true;
+	require(open_channel(1, false, 0) == OPENED, "known account doesn't wait");
+	identity_resolved = false;
+	fail_open = true;
+	i = open_errors;
+	run_queue();
+	require(open_errors == i + 1, "queued open can still be refused");
+	fail_open = false;
+
+	/* Disconnected while queued, even if its id is in use again */
+	require(open_channel(1, false, 0) == WAITING, "open queued before disconnect");
+	sv2_strat_drop_client(1);
+	setup_client(1, "192.0.2.1");
+	calls = session_open_calls;
+	run_queue();
+	require(session_open_calls == calls, "disconnected client's open is discarded");
+
+	/* Disconnected while it's being handled */
+	require(open_channel(1, true, 0) == WAITING, "open queued before disconnect");
+	drop_during_open = true;
+	run_queue();
+	drop_during_open = false;
+	require_nothing_used();
+
+	/* One source can't fill the queue, however many connections it has */
+	setup_client(2, "192.0.2.2");
+	setup_client(3, "192.0.2.2");
+	for (i = 0; i < SV2_MAX_DEFERRED_SOURCE; i++)
+		require(open_channel(2 + (i & 1), false, 0) == WAITING, "source within queue limit");
+	require(open_channel(2, false, 0) == REFUSED && open_channel(3, true, 0) == REFUSED,
+		"source queue limit covers all of its connections");
+	setup_client(4, "192.0.2.4");
+	require(open_channel(4, false, 0) == WAITING, "another source can still queue");
+	sv2_strat_drop_all();
+	run_queue();
+	require_nothing_used();
+
+	/* The queue as a whole is bounded as well */
+	for (i = 0; i < SV2_MAX_DEFERRED_GLOBAL; i++) {
+		char address[32];
+
+		if (!(i % SV2_MAX_DEFERRED_SOURCE)) {
+			snprintf(address, sizeof(address), "198.51.100.%u",
+				 i / SV2_MAX_DEFERRED_SOURCE);
+			setup_client(100 + i / SV2_MAX_DEFERRED_SOURCE, address);
+		}
+		require(open_channel(100 + i / SV2_MAX_DEFERRED_SOURCE, false, 0) == WAITING,
+			"within total queue limit");
+	}
+	setup_client(5, "192.0.2.5");
+	require(open_channel(5, false, 0) == REFUSED, "total queue limit");
+	sv2_strat_drop_all();
+	run_queue();
+	require_nothing_used();
+	identity_resolved = true;
 }
 
 static void check_open_disconnect(bool extended)
@@ -676,6 +915,8 @@ int main(void)
 	check_job_targets(true);
 	check_custom_validation();
 	check_admission_limits();
+	check_source_limits();
+	check_deferred_opens();
 	check_open_disconnect(false);
 	check_open_disconnect(true);
 	check_protocol_validation();

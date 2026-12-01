@@ -59,7 +59,7 @@ void sv2_clear_server_keys(void);
 const struct sv2_noise_server_keys *sv2_get_server_keys(void);
 
 /*
- * Handshake DoS: atomically check per-IP + global caps and reserve a slot
+ * Handshake DoS: atomically check per-source + global caps and reserve a slot
  * before expensive Noise keygen. On success the caller owns a global
  * in-flight slot and must call sv2_handshake_release() on complete or drop
  * (sv2_conn_free does this when hs_inflight is set).

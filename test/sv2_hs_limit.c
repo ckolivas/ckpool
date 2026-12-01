@@ -5,6 +5,8 @@
  *  - per-IP cap is enforced atomically (try_reserve, not allow-then-note)
  *  - global in-flight cap
  *  - release frees a global slot
+ *  - any number of sources can connect, without refusing new ones
+ *  - IPv6 is limited by /64, and IPv4 mapped addresses as IPv4
  */
 
 #include "config.h"
@@ -28,11 +30,54 @@ static void expect(bool cond, const char *msg)
 	}
 }
 
+/* Reserve and release, so only the per-source limits apply */
+static bool handshake(const char *addr)
+{
+	if (!sv2_handshake_try_reserve(addr))
+		return false;
+	sv2_handshake_release();
+	return true;
+}
+
+static void check_sources(void)
+{
+	char addr[64], source[INET6_ADDRSTRLEN];
+	int i, granted;
+
+	/* More sources than are remembered, all within one window */
+	for (i = granted = 0; i < 70000; i++) {
+		snprintf(addr, sizeof(addr), "172.%d.%d.%d", i >> 16, (i >> 8) & 255, i & 255);
+		granted += handshake(addr);
+	}
+	expect(granted == 70000, "new sources are never refused for lack of room");
+	for (i = granted = 1; i < 40; i++)
+		granted += handshake(addr);
+	expect(granted == 30, "a recent source is still limited after others were forgotten");
+
+	for (i = granted = 0; i < 40; i++) {
+		snprintf(addr, sizeof(addr), "2001:db8:1:2:%x::%x", i + 1, i);
+		granted += handshake(addr);
+	}
+	expect(granted == 30, "IPv6 addresses in one /64 share a limit");
+	expect(handshake("2001:db8:1:3::1"), "another IPv6 /64 has its own limit");
+
+	for (i = granted = 0; i < 40; i++)
+		granted += handshake("::ffff:192.0.2.1");
+	expect(granted == 30 && !handshake("192.0.2.1"),
+	       "an IPv4 mapped address shares its IPv4 address's limit");
+	expect(handshake("::ffff:192.0.2.2"), "different IPv4 mapped addresses don't share a limit");
+
+	address_source(source, "not an address");
+	expect(!strcmp(source, "not an address"), "anything else is its own source");
+}
+
 int main(void)
 {
 	int i;
 
 	fails = 0;
+
+	check_sources();
 
 	/* Per-IP: SV2_HS_MAX_PER_MIN is 30 — first 30 succeed, 31st fails. */
 	for (i = 0; i < 30; i++) {
