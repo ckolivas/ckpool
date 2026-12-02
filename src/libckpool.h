@@ -572,6 +572,19 @@ void block_socket(int fd);
 void _close(int *fd, const char *file, const char *func, const int line);
 #define _Close(FD) _close(FD, __FILE__, __func__, __LINE__)
 #define Close(FD) _close(&FD, __FILE__, __func__, __LINE__)
+
+/* Convert to int64_t, saturating rather than raising FE_INVALID, which ckpool
+ * makes fatal, for values out of its range. NaN gives 0. */
+static inline int64_t double_to_i64_sat(const double d)
+{
+	if (d != d)
+		return 0;
+	if (d >= 9223372036854775808.0)
+		return INT64_MAX;
+	if (d <= -9223372036854775808.0)
+		return INT64_MIN;
+	return (int64_t)d;
+}
 int bind_socket(char *url, char *port);
 int connect_socket(char *url, char *port);
 int round_trip(char *url);

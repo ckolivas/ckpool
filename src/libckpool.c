@@ -2714,8 +2714,10 @@ void target_from_diff(uchar *target, double diff)
 	uint64_t h64;
 	double d64, dcut64;
 
-	if (unlikely(diff == 0.0)) {
-		/* This shouldn't happen but best we check to prevent a crash */
+	/* Anything this small gives a target too large for its top 64 bits,
+	 * and converting that, or NaN, to an integer raises FE_INVALID, which
+	 * is fatal. Use the easiest target instead. */
+	if (unlikely(!isfinite(diff) || diff < 0.0001)) {
 		memset(target, 0xff, 32);
 		return;
 	}

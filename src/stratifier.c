@@ -3684,7 +3684,10 @@ static void update_diff(const char *cmd)
 	}
 
 	/* We only really care about integer diffs so clamp the lower limit to
-	 * 1 or it will round down to zero. */
+	 * 1 or it will round down to zero. Bound it above as suggest_diff does,
+	 * as it ends up converted to int64_t, which fails fatally if it can't. */
+	if (unlikely(!isfinite(diff) || diff > 1e18))
+		diff = 1e18;
 	if (unlikely(diff < 1))
 		diff = 1;
 
@@ -6116,7 +6119,7 @@ static void read_userstats(sdata_t *sdata, int tvsec_diff)
 		yyjson_obj_get_int64(&authorised, val, "authorised");
 		user->auth_time = authorised;
 		if (user->best_diff > user->best_ever)
-			user->best_ever = user->best_diff;
+			user->best_ever = double_to_i64_sat(user->best_diff);
 		LOGINFO("Successfully read user %s stats %f %f %f %f %f %f %ld %ld", user->username,
 			user->dsps1, user->dsps5, user->dsps60, user->dsps1440,
 			user->dsps10080, user->best_diff, user->best_ever, user->auth_time);
@@ -6155,7 +6158,7 @@ static void read_userstats(sdata_t *sdata, int tvsec_diff)
 			yyjson_obj_get_double(&worker->best_diff, arr_val, "bestshare");
 			yyjson_obj_get_int64(&worker->best_ever, arr_val, "bestever");
 			if (worker->best_diff > worker->best_ever)
-				worker->best_ever = worker->best_diff;
+				worker->best_ever = double_to_i64_sat(worker->best_diff);
 			yyjson_obj_get_int64(&worker->shares, arr_val, "shares");
 			LOGINFO("Successfully read worker %s stats %f %f %f %f %f %ld", worker->workername,
 				worker->dsps1, worker->dsps5, worker->dsps60, worker->dsps1440, worker->best_diff, worker->best_ever);
@@ -6760,9 +6763,9 @@ static void add_submit(stratum_instance_t *client, const double diff, const bool
 	if (mindiff) {
 		if (drr < 0.5)
 			return;
-		optimal = lround(dsps * 2.4);
+		optimal = double_to_i64_sat(round(dsps * 2.4));
 	} else
-		optimal = lround(dsps * 3.33);
+		optimal = double_to_i64_sat(round(dsps * 3.33));
 
 	/* Clamp to mindiff ~ network_diff */
 
@@ -8008,12 +8011,14 @@ static void check_best_diff(sdata_t *sdata, user_instance_t *user,worker_instanc
 	char buf[512];
 	bool best_ever = false, best_worker = false, best_user = false;
 
+	/* A share this lucky is a block, so it must not be fatal: converting a
+	 * diff of 2^63 or more to int64_t raises FE_INVALID */
 	if (sdiff > user->best_ever) {
-		user->best_ever = sdiff;
+		user->best_ever = double_to_i64_sat(sdiff);
 		best_ever = true;
 	}
 	if (sdiff > worker->best_ever) {
-		worker->best_ever = sdiff;
+		worker->best_ever = double_to_i64_sat(sdiff);
 		best_ever = true;
 	}
 	if (sdiff > worker->best_diff) {
@@ -8562,6 +8567,9 @@ static void suggest_diff(stratum_instance_t *client, const char *method,
 	} else if (sscanf(method, "mining.suggest_difficulty(%"PRId64, &sdiff) != 1) {
 		LOGINFO("Failed to parse suggest_difficulty for client %s", client->identity);
 		return;
+	} else if (sdiff > 1000000000000000000LL) {
+		/* The same bound as above */
+		sdiff = 1000000000000000000LL;
 	}
 	/* Clamp suggest diff to global pool mindiff, or to highdiff on a
 	 * highdiff port, since suggest_diff replaces the highdiff floor set

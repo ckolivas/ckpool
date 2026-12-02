@@ -2,6 +2,8 @@
  * which carry SV2 frames over the passthrough link. */
 #include "config.h"
 
+#include <fenv.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,6 +33,29 @@ static void vector(const char *plain, const char *enc)
 	free(dec);
 }
 
+/* ckpool makes FE_INVALID fatal, so converting out of range values must not
+ * raise it */
+static void check_conversions(void)
+{
+	uchar target[32], easiest[32];
+
+	feenableexcept(FE_DIVBYZERO | FE_INVALID);
+	check(double_to_i64_sat(1e300) == INT64_MAX && double_to_i64_sat(-1e300) == INT64_MIN &&
+	      double_to_i64_sat(9223372036854775808.0) == INT64_MAX &&
+	      double_to_i64_sat(nan("")) == 0 && double_to_i64_sat(HUGE_VAL) == INT64_MAX &&
+	      double_to_i64_sat(12345.9) == 12345, "saturating conversion");
+	memset(easiest, 0xff, sizeof(easiest));
+	target_from_diff(target, 1e-30);
+	check(!memcmp(target, easiest, 32), "tiny diff gives the easiest target");
+	target_from_diff(target, -5);
+	check(!memcmp(target, easiest, 32), "negative diff gives the easiest target");
+	target_from_diff(target, nan(""));
+	check(!memcmp(target, easiest, 32), "NaN diff gives the easiest target");
+	target_from_diff(target, 1);
+	check(memcmp(target, easiest, 32), "diff 1 target");
+	fedisableexcept(FE_DIVBYZERO | FE_INVALID);
+}
+
 int main(void)
 {
 	static const char *bad[] = { "", "A", "AB", "ABC", "A===", "=AAA", "AA=A",
@@ -38,6 +63,8 @@ int main(void)
 	uchar buf[1024], *dec;
 	size_t len;
 	int i, n;
+
+	check_conversions();
 
 	/* RFC 4648 test vectors */
 	vector("f", "Zg==");
