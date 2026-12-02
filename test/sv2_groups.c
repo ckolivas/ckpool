@@ -440,13 +440,15 @@ static void check_custom_validation(void)
 		require(token_unpins > unpins, "replaced custom jobs released");
 	}
 
-	/* A share on a custom job pins the token for itself, released when the
-	 * share is done. Neither happens under sv2_lock. */
+	/* A share on a custom job shares the job, and with it the job's token pin,
+	 * rather than copying it, keeping it after the ring replaces it. Its last
+	 * reference then releases the token, without sv2_lock. */
 	{
 		struct sv2_submit_shares_extended sub = {0};
+		struct sv2_custom_job *cj = ch->custom;
 		struct sv2_share_job *job;
 		uint8_t payload[128];
-		unsigned int pins = token_pins, unpins = token_unpins;
+		unsigned int pins = token_pins, unpins = token_unpins, refs = cj->refs;
 		size_t len;
 
 		sub.base.channel_id = ch->channel_id;
@@ -458,11 +460,23 @@ static void check_custom_validation(void)
 			"encode custom share");
 		send_request(SV2_MSG_SUBMIT_SHARES_EXTENDED, payload, len, false);
 		job = queued_share;
-		require(job && job->is_custom && job->custom && job->custom->token_pinned &&
-			token_pins == pins + 1, "custom share pins its own token");
+		require(job && job->is_custom && job->custom == cj && cj->refs == refs + 1 &&
+			token_pins == pins, "custom share shares the job and its pin");
 		free_share_job(queued_share);
 		queued_share = NULL;
-		require(token_unpins == unpins + 1, "and unpins it when done");
+		require(cj->refs == refs && token_unpins == unpins, "and gives it back");
+
+		send_request(SV2_MSG_SUBMIT_SHARES_EXTENDED, payload, len, false);
+		job = queued_share;
+		require(job && job->custom == cj, "custom share queued again");
+		for (i = 0; i < SV2_JOB_RING; i++)
+			check_custom_request(&req, true);
+		/* The others the ring held are released */
+		require(ch->custom != cj && cj->refs == 1, "replaced job lives on for the share");
+		unpins = token_unpins;
+		free_share_job(queued_share);
+		queued_share = NULL;
+		require(token_unpins == unpins + 1, "its last reference releases the token");
 	}
 	/* A new tip clears custom jobs, releasing them after unlocking */
 	require(ch->custom && token_pins > token_unpins, "custom jobs still held");

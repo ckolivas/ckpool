@@ -91,9 +91,9 @@ enum sv2_work_src {
 
 /* Snapshot of an accepted custom job for share reconstruction */
 struct sv2_custom_job {
-	/* Group slots share this immutable material. Changed atomically so the
-	 * last reference can be dropped without sv2_lock, as freeing unpins the
-	 * token, which takes jd_lock. */
+	/* Group slots and queued shares share this immutable material. Changed
+	 * atomically so the last reference can be dropped without sv2_lock, as
+	 * freeing unpins the token, which takes jd_lock. */
 	unsigned int refs;
 	struct sv2_custom_job *dead_next;	/* Freed after unlocking */
 	bool token_pinned;
@@ -137,7 +137,7 @@ struct sv2_share_job {
 	uint8_t extranonce_len;
 	uint8_t en1[16];
 	uint8_t en1_len;
-	struct sv2_custom_job *custom;	/* owned deep copy if is_custom */
+	struct sv2_custom_job *custom;	/* a reference to the shared job if is_custom */
 };
 
 struct sv2_job_slot {
@@ -2212,7 +2212,7 @@ static uint8_t *handle_submit_extended(struct sv2_client *c, const uint8_t *payl
 	struct sv2_submit_shares_extended sub;
 	struct sv2_channel *ch;
 	struct sv2_share_job *job;
-	struct sv2_custom_job *cj_copy = NULL;
+	struct sv2_custom_job *cj = NULL;
 	int64_t instance_id = 0, workbase_id = 0;
 	double ch_diff = 0;
 	uint16_t en_sz = 0;
@@ -2250,27 +2250,19 @@ static uint8_t *handle_submit_extended(struct sv2_client *c, const uint8_t *payl
 			en1_len = sizeof(en1_snap);
 		if (en1_len)
 			memcpy(en1_snap, ch->enonce1, en1_len);
-		/* Reject cheap errors before copying a possibly 64 KiB coinbase. */
 		if (ok_job && sub.extranonce_len == en_sz &&
 		    sv2_submit_version_ok(sub.base.version, job_version, version_rolling)) {
+			/* Still charged for the whole job, which the share can
+			 * keep alive after it leaves the ring */
 			if (is_custom && cj_slot)
 				charge += sizeof(*cj_slot) + cj_slot->coinbase_tx_outputs_len;
 			reserved = reserve_share_locked(c, charge);
 		}
+		/* Share the immutable job rather than copying it. Its token
+		 * stays pinned until the last reference to it goes. */
 		if (reserved && is_custom && cj_slot) {
-			cj_copy = ckzalloc(sizeof(*cj_copy));
-			*cj_copy = *cj_slot;
-			cj_copy->refs = 1;
-			/* Pinned after unlocking, as that takes jd_lock */
-			cj_copy->token_pinned = false;
-			if (cj_slot->coinbase_tx_outputs_len) {
-				cj_copy->coinbase_tx_outputs =
-					ckalloc(cj_slot->coinbase_tx_outputs_len);
-				memcpy(cj_copy->coinbase_tx_outputs,
-				       cj_slot->coinbase_tx_outputs,
-				       cj_slot->coinbase_tx_outputs_len);
-			} else
-				cj_copy->coinbase_tx_outputs = NULL;
+			__atomic_add_fetch(&cj_slot->refs, 1, __ATOMIC_RELAXED);
+			cj = cj_slot;
 		}
 	}
 	mutex_unlock(&sv2_lock);
@@ -2281,28 +2273,25 @@ static uint8_t *handle_submit_extended(struct sv2_client *c, const uint8_t *payl
 		return submit_error_reply(sub.base.channel_id, sub.base.sequence_number,
 					  "invalid-channel-id", replylen);
 	if (!ok_job) {
-		free_custom_job(cj_copy);
+		free_custom_job(cj);
 		return submit_error_reply(sub.base.channel_id, sub.base.sequence_number,
 					  "invalid-job-id", replylen);
 	}
 	if (sub.extranonce_len != en_sz) {
-		free_custom_job(cj_copy);
+		free_custom_job(cj);
 		return submit_error_reply(sub.base.channel_id, sub.base.sequence_number,
 					  "invalid-extranonce-size", replylen);
 	}
 	if (!sv2_submit_version_ok(sub.base.version, job_version, version_rolling)) {
-		free_custom_job(cj_copy);
+		free_custom_job(cj);
 		return submit_error_reply(sub.base.channel_id, sub.base.sequence_number,
 					  "invalid-share", replylen);
 	}
 	if (!reserved)
 		return submit_error_reply(sub.base.channel_id, sub.base.sequence_number,
 					  "too-many-submissions", replylen);
-	/* The job's slot may have been replaced since, so this can fail */
-	if (cj_copy)
-		cj_copy->token_pinned = sv2_jd_pin_token(cj_copy->token, cj_copy->token_len);
-	if (is_custom && (!cj_copy || !cj_copy->token_pinned)) {
-		free_custom_job(cj_copy);
+	if (is_custom && (!cj || !cj->token_pinned)) {
+		free_custom_job(cj);
 		release_share(c, charge);
 		return submit_error_reply(sub.base.channel_id, sub.base.sequence_number,
 					  "invalid-job-id", replylen);
@@ -2328,8 +2317,8 @@ static uint8_t *handle_submit_extended(struct sv2_client *c, const uint8_t *payl
 	job->en1_len = en1_len;
 	if (en1_len)
 		memcpy(job->en1, en1_snap, en1_len);
-	job->custom = cj_copy;
-	cj_copy = NULL;
+	job->custom = cj;
+	cj = NULL;
 	if (!enqueue_share_job(job))
 		return submit_error_reply(sub.base.channel_id, sub.base.sequence_number,
 					  "internal-error", replylen);
