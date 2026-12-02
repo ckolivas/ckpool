@@ -316,14 +316,25 @@ static void pending_shrink_locked(void)
 	}
 }
 
-/* Hash of declare template identity + tip prevhash (must re-validate on tip). */
-static void template_hash(const struct sv2_jd_pending *pend, uint8_t out[32])
+/* The current tip's previous block hash, or zeros without one */
+static void jd_tip_prev(uint8_t prev[32])
+{
+	uint32_t tip_ver, tip_ntime, tip_nbits;
+
+	if (!stratifier_sv2_tip_for_jd(&tip_ver, &tip_ntime, &tip_nbits, prev))
+		memset(prev, 0, 32);
+}
+
+/* Hash of declare template identity + tip prevhash (must re-validate on tip).
+ * prev is from jd_tip_prev(), which is cheap to compare to see if the tip has
+ * moved since, rather than hashing the whole template again. */
+static void template_hash(const struct sv2_jd_pending *pend, const uint8_t prev[32],
+			  uint8_t out[32])
 {
 	size_t n = 4 + 32 + pend->coinbase_tx_prefix_len + pend->coinbase_tx_suffix_len +
 		   (size_t)pend->wtxid_count * 32;
 	uint8_t *buf, *p;
-	uint32_t le, tip_ver, tip_ntime, tip_nbits;
-	uint8_t prevhash_hdr[32];
+	uint32_t le;
 
 	buf = ckalloc(n ? n : 1);
 	p = buf;
@@ -331,10 +342,7 @@ static void template_hash(const struct sv2_jd_pending *pend, uint8_t out[32])
 	memcpy(p, &le, 4);
 	p += 4;
 	/* Scope coalesce to current tip so we never skip checkBlock across tips */
-	if (stratifier_sv2_tip_for_jd(&tip_ver, &tip_ntime, &tip_nbits, prevhash_hdr))
-		memcpy(p, prevhash_hdr, 32);
-	else
-		memset(p, 0, 32);
+	memcpy(p, prev, 32);
 	p += 32;
 	if (pend->coinbase_tx_prefix_len) {
 		memcpy(p, pend->coinbase_tx_prefix, pend->coinbase_tx_prefix_len);
@@ -768,17 +776,17 @@ static void cache_evict_oldest_locked(int n_evict)
 	}
 }
 
-static void cache_put_tx(const uint8_t *raw, uint32_t raw_len)
+/* Caller holds jd_lock. Takes ownership of raw, already hashed to wtxid and
+ * copied without jd_lock, returning false if it's not wanted. */
+static bool cache_put_tx_locked(uint8_t *raw, uint32_t raw_len, const uint8_t wtxid[32])
 {
 	struct sv2_tx_cache_ent *e;
-	uint8_t wtxid[32];
 
 	if (!raw || !raw_len)
-		return;
-	gen_hash((uchar *)raw, wtxid, (int)raw_len);
+		return false;
 	HASH_FIND(hh, tx_cache, wtxid, 32, e);
 	if (e)
-		return;
+		return false;
 	/*
 	 * Bound bytes as well as entries: a transaction runs to
 	 * SV2_MAX_TX_BYTES, so an entry cap alone leaves the cache byte
@@ -790,16 +798,16 @@ static void cache_put_tx(const uint8_t *raw, uint32_t raw_len)
 		cache_evict_oldest_locked(SV2_JD_CACHE_EVICT_BATCH);
 	if (tx_cache_count >= SV2_JD_MAX_CACHE_TXS ||
 	    tx_cache_bytes + raw_len > SV2_JD_MAX_CACHE_BYTES)
-		return;
+		return false;
 	e = ckzalloc(sizeof(*e));
 	memcpy(e->wtxid, wtxid, 32);
-	e->raw = ckalloc(raw_len);
-	memcpy(e->raw, raw, raw_len);
+	e->raw = raw;
 	e->raw_len = raw_len;
 	e->created = time(NULL);
 	HASH_ADD(hh, tx_cache, wtxid, 32, e);
 	tx_cache_count++;
 	tx_cache_bytes += raw_len;
+	return true;
 }
 
 static struct sv2_tx_cache_ent *cache_get(const uint8_t wtxid[32])
@@ -987,15 +995,18 @@ static bool pending_rebuild_size_ok(const struct sv2_jd_pending *p,
 }
 
 /*
- * Accept only txs whose sha256d matches a wtxid on this pending. Also insert
- * those into the global cache for later declares. Caller holds jd_lock.
+ * Accept only txs whose sha256d, already in hashes, matches a wtxid on this
+ * pending, setting matched[] for those so the caller can cache them. p must be
+ * the caller's own, as this copies transactions and runs without jd_lock.
  */
 static bool pending_store_matching_txs(struct sv2_jd_pending *p,
-				       uint8_t **txs, uint32_t *lens, uint16_t ntx)
+				       uint8_t **txs, uint32_t *lens,
+				       const uint8_t *hashes, bool *matched,
+				       uint16_t ntx)
 {
 	struct wtxid_ord *ord, key, *hit;
 	uint16_t i, j;
-	uint8_t hash[32];
+	const uint8_t *hash;
 
 	if (!p)
 		return false;
@@ -1013,13 +1024,13 @@ static bool pending_store_matching_txs(struct sv2_jd_pending *p,
 	for (i = 0; i < ntx; i++) {
 		if (!txs[i] || !lens[i])
 			continue;
-		gen_hash((uchar *)txs[i], hash, (int)lens[i]);
+		hash = hashes + (size_t)i * 32;
 		key.h = hash;
 		key.idx = 0;
 		hit = bsearch(&key, ord, p->wtxid_count, sizeof(*ord), wtxid_ord_cmp);
 		if (!hit)
 			continue;
-		cache_put_tx(txs[i], lens[i]);
+		matched[i] = true;
 		j = (uint16_t)(hit - ord);
 		while (j > 0 && !memcmp(ord[j - 1].h, hash, 32))
 			j--;
@@ -1257,33 +1268,46 @@ static uint8_t *error_declare(uint32_t request_id, const char *code, size_t *rep
 	return reply_frame(SV2_MSG_DECLARE_MINING_JOB_ERROR, pbuf, plen, replylen);
 }
 
-/* Commit to the declared legacy coinbase and transaction tree, substituting
- * zeroes for the channel extranonce. Witness data stays in the saved block. */
-static void token_commit_custom(struct sv2_jd_token *tok)
+/*
+ * What a declared job commits to, for checking custom jobs and solutions
+ * against it: the coinbase txid and merkle root with the extranonce zeroed,
+ * and the coinbase's merkle branch. Witness data stays in the saved block.
+ */
+struct sv2_jd_commit {
+	uint8_t enonce_len;
+	bool valid;
+	uint8_t coinbase_zero_txid[32], merkle_zero_root[32];
+	uint8_t coinbase_path[32][32], coinbase_path_len;
+};
+
+/* This strips and hashes every transaction, so it runs without jd_lock, on a
+ * pending that belongs to the caller. */
+static void pending_commit_custom(const struct sv2_jd_pending *pend, uint8_t enonce_len,
+				  struct sv2_jd_commit *cm)
 {
-	uint8_t *cb, (*txids)[32];
-	size_t len = tok->coinbase_tx_prefix_len + tok->enonce_len + tok->coinbase_tx_suffix_len;
+	uint8_t *cb, (*txids)[32] = NULL;
+	size_t len = pend->coinbase_tx_prefix_len + enonce_len + pend->coinbase_tx_suffix_len;
 	unsigned int i, n;
 
-	tok->coinbase_path_len = 0;
-	tok->have_custom_commitment = false;
+	memset(cm, 0, sizeof(*cm));
+	cm->enonce_len = enonce_len;
 	cb = ckzalloc(len ? len : 1);
-	memcpy(cb, tok->coinbase_tx_prefix, tok->coinbase_tx_prefix_len);
-	memcpy(cb + tok->coinbase_tx_prefix_len + tok->enonce_len,
-	       tok->coinbase_tx_suffix, tok->coinbase_tx_suffix_len);
-	if (!sv2_bitcoin_txid(cb, len, tok->coinbase_zero_txid)) {
+	memcpy(cb, pend->coinbase_tx_prefix, pend->coinbase_tx_prefix_len);
+	memcpy(cb + pend->coinbase_tx_prefix_len + enonce_len,
+	       pend->coinbase_tx_suffix, pend->coinbase_tx_suffix_len);
+	if (!sv2_bitcoin_txid(cb, len, cm->coinbase_zero_txid)) {
 		free(cb);
 		return;
 	}
 	free(cb);
-	txids = ckzalloc(((size_t)tok->wtxid_count + 1) * 32);
-	for (i = 0; i < tok->wtxid_count; i++) {
-		if (!sv2_bitcoin_txid(tok->tx_raws[i], tok->tx_lens[i], txids[i + 1]))
+	txids = ckzalloc(((size_t)pend->wtxid_count + 1) * 32);
+	for (i = 0; i < pend->wtxid_count; i++) {
+		if (!sv2_bitcoin_txid(pend->tx_raws[i], pend->tx_lens[i], txids[i + 1]))
 			goto out;
 	}
 	/* Cache the coinbase branch once; PushSolution need only hash its coinbase. */
-	for (n = tok->wtxid_count + 1; n > 1; n = (n + 1) / 2) {
-		memcpy(tok->coinbase_path[tok->coinbase_path_len++], txids[1], 32);
+	for (n = pend->wtxid_count + 1; n > 1; n = (n + 1) / 2) {
+		memcpy(cm->coinbase_path[cm->coinbase_path_len++], txids[1], 32);
 		for (i = 0; i < n; i += 2) {
 			uint8_t pair[64];
 
@@ -1292,10 +1316,19 @@ static void token_commit_custom(struct sv2_jd_token *tok)
 			gen_hash(pair, txids[i / 2], sizeof(pair));
 		}
 	}
-	memcpy(tok->merkle_zero_root, txids[0], 32);
-	tok->have_custom_commitment = true;
+	memcpy(cm->merkle_zero_root, txids[0], 32);
+	cm->valid = true;
 out:
 	free(txids);
+}
+
+static void token_set_commit(struct sv2_jd_token *tok, const struct sv2_jd_commit *cm)
+{
+	tok->have_custom_commitment = cm->valid;
+	memcpy(tok->coinbase_zero_txid, cm->coinbase_zero_txid, 32);
+	memcpy(tok->merkle_zero_root, cm->merkle_zero_root, 32);
+	memcpy(tok->coinbase_path, cm->coinbase_path, sizeof(tok->coinbase_path));
+	tok->coinbase_path_len = cm->coinbase_path_len;
 }
 
 /*
@@ -1304,7 +1337,8 @@ out:
  */
 static void token_steal_declare_locked(struct sv2_jd_token *tok,
 				       struct sv2_jd_pending *pend,
-				       uint8_t enonce_used, uint64_t snapshot_bytes)
+				       uint8_t enonce_used, uint64_t snapshot_bytes,
+				       const struct sv2_jd_commit *cm)
 {
 	tok->declared = true;
 	/* The declared TTL starts when reconstruction material is installed. */
@@ -1319,7 +1353,7 @@ static void token_steal_declare_locked(struct sv2_jd_token *tok,
 	tok->wtxid_list = pend->wtxid_list;
 	tok->tx_raws = pend->tx_raws;
 	tok->tx_lens = pend->tx_lens;
-	token_commit_custom(tok);
+	token_set_commit(tok, cm);
 	tok->snapshot_bytes = snapshot_bytes;
 	jd_token_snapshot_bytes += snapshot_bytes;
 	pend->coinbase_tx_prefix = NULL;
@@ -1346,10 +1380,14 @@ static void token_fill_unique_locked(struct sv2_jd_token *tok)
  * redeclare reuses that immutable snapshot; a changed redeclare mints a new
  * token so the previous generation stays available for retained custom jobs.
  * Success returns the bound token via pend->token.
- * 0 ok, 1 bad token/material, 2 busy, 3 oversized reconstruction.
+ * 0 ok, 1 bad token/material, 2 busy, 3 oversized reconstruction, or
+ * TOKEN_NEEDS_COMMIT if new material needs cm, which is too slow to build under
+ * jd_lock: use token_accept_declare_relock().
  */
+#define TOKEN_NEEDS_COMMIT 4
 static int token_accept_declare_locked(struct sv2_jd_pending *pend,
-				       uint8_t enonce_used)
+				       uint8_t enonce_used,
+				       const struct sv2_jd_commit *cm)
 {
 	struct sv2_jd_token *parent, *tok, *retire;
 	uint64_t snapshot_bytes;
@@ -1387,6 +1425,8 @@ static int token_accept_declare_locked(struct sv2_jd_pending *pend,
 		return 1;
 	if (!pending_rebuild_size_ok(pend, enonce_used))
 		return 3;
+	if (!cm || cm->enonce_len != enonce_used)
+		return TOKEN_NEEDS_COMMIT;
 	snapshot_bytes = pending_snapshot_bytes(pend);
 	retire = snapshot_to_retire_locked(pend->client_id);
 	/* Account for replacement without dropping history on a failed declare. */
@@ -1400,7 +1440,7 @@ static int token_accept_declare_locked(struct sv2_jd_pending *pend,
 		return 2;
 	}
 	if (!parent->declared) {
-		token_steal_declare_locked(parent, pend, enonce_used, snapshot_bytes);
+		token_steal_declare_locked(parent, pend, enonce_used, snapshot_bytes, cm);
 		note_snapshot_locked(parent);
 		if (retire)
 			free_token_snapshot_locked(retire);
@@ -1428,7 +1468,7 @@ static int token_accept_declare_locked(struct sv2_jd_pending *pend,
 		memcpy(tok->payout_script, parent->payout_script,
 		       parent->payout_script_len);
 	}
-	token_steal_declare_locked(tok, pend, enonce_used, snapshot_bytes);
+	token_steal_declare_locked(tok, pend, enonce_used, snapshot_bytes, cm);
 	HASH_ADD(hh, jd_tokens, token, SV2_JD_TOKEN_BYTES, tok);
 	jd_token_count++;
 	note_snapshot_locked(tok);
@@ -1439,6 +1479,26 @@ static int token_accept_declare_locked(struct sv2_jd_pending *pend,
 	LOGINFO("SV2 JD declare minted new token client %"PRId64" (prior declared)",
 		pend->client_id);
 	return 0;
+}
+
+/*
+ * Caller holds jd_lock and owns pend. Like token_accept_declare_locked(), but
+ * if a commitment is needed, it's built after releasing jd_lock, which is then
+ * taken again. So the caller must not rely on anything it found under jd_lock
+ * before this.
+ */
+static int token_accept_declare_relock(struct sv2_jd_pending *pend, uint8_t enonce_used)
+{
+	struct sv2_jd_commit cm;
+	int rc;
+
+	rc = token_accept_declare_locked(pend, enonce_used, NULL);
+	if (rc != TOKEN_NEEDS_COMMIT)
+		return rc;
+	mutex_unlock(&jd_lock);
+	pending_commit_custom(pend, enonce_used, &cm);
+	mutex_lock(&jd_lock);
+	return token_accept_declare_locked(pend, enonce_used, &cm);
 }
 
 static const char *token_accept_error(int rc)
@@ -1516,37 +1576,45 @@ static void remove_pending_declare_locked(int64_t client_id, uint32_t request_id
  */
 static uint8_t *try_coalesce_declare(struct sv2_jd_pending *pend, size_t *replylen)
 {
-	uint8_t thash[32], thash2[32];
+	uint8_t thash[32], prev[32], prev2[32];
 	uint8_t enonce_used = SV2_JD_DEFAULT_ENONCE_LEN;
+	struct sv2_jd_commit cm;
 	time_t now = time(NULL);
 	bool hit = false;
+	int rc;
 
-	template_hash(pend, thash);
+	jd_tip_prev(prev);
+	template_hash(pend, prev, thash);
+	/* The tip may have moved while hashing */
+	jd_tip_prev(prev2);
+	if (memcmp(prev, prev2, 32))
+		return NULL;
+
 	ensure_lock();
 	mutex_lock(&jd_lock);
 	if (!coalesce_lookup_locked(thash, &enonce_used, now)) {
 		mutex_unlock(&jd_lock);
 		return NULL;
 	}
-	mutex_unlock(&jd_lock);
-
-	/* Tip may have moved while unlocked — re-hash and re-lookup. */
-	template_hash(pend, thash2);
-	if (memcmp(thash, thash2, 32) != 0)
-		return NULL;
-
-	ensure_lock();
-	mutex_lock(&jd_lock);
-	if (coalesce_lookup_locked(thash2, &enonce_used, now)) {
-		int rc = token_accept_declare_locked(pend, enonce_used);
-
-		if (rc) {
+	rc = token_accept_declare_locked(pend, enonce_used, NULL);
+	if (rc == TOKEN_NEEDS_COMMIT) {
+		mutex_unlock(&jd_lock);
+		pending_commit_custom(pend, enonce_used, &cm);
+		mutex_lock(&jd_lock);
+		/* Only still a hit if the tip hasn't changed, clearing the cache */
+		if (coalesce_lookup_locked(thash, &enonce_used, now) &&
+		    enonce_used == cm.enonce_len)
+			rc = token_accept_declare_locked(pend, enonce_used, &cm);
+		else {
 			mutex_unlock(&jd_lock);
-			return error_declare(pend->request_id, token_accept_error(rc),
-					     replylen);
+			return NULL;
 		}
-		hit = true;
 	}
+	if (rc) {
+		mutex_unlock(&jd_lock);
+		return error_declare(pend->request_id, token_accept_error(rc), replylen);
+	}
+	hit = true;
 	mutex_unlock(&jd_lock);
 
 	if (!hit)
@@ -1573,7 +1641,7 @@ static uint8_t *finalize_declare_check(struct sv2_jd_pending *pend, size_t *repl
 	uint8_t enonce_try[SV2_JD_ENONCE_MAX_TRIES];
 	unsigned enonce_ntry = 0;
 	uint8_t enonce_used = SV2_JD_DEFAULT_ENONCE_LEN;
-	uint8_t thash[32];
+	uint8_t thash[32], prev[32];
 	unsigned ti;
 	int valid = 0;
 	char reason[256] = "", debug[512] = "";
@@ -1581,7 +1649,8 @@ static uint8_t *finalize_declare_check(struct sv2_jd_pending *pend, size_t *repl
 	time_t now = time(NULL);
 
 	/* Tip identity for this validation; only coalesce-note if still same after. */
-	template_hash(pend, thash);
+	jd_tip_prev(prev);
+	template_hash(pend, prev, thash);
 
 	/*
 	 * Extranonce length: prefer coinbase-derived (SRI JDC = full en1+en2),
@@ -1691,25 +1760,27 @@ static uint8_t *finalize_declare_check(struct sv2_jd_pending *pend, size_t *repl
 	 * cache under the new tip (that would skip validation on the new tip).
 	 */
 	{
-		uint8_t thash_post[32];
+		uint8_t prev_post[32];
 		bool tip_stable;
-
-		template_hash(pend, thash_post);
-		tip_stable = (memcmp(thash, thash_post, 32) == 0);
+		int rc;
 
 		ensure_lock();
 		mutex_lock(&jd_lock);
-		int rc = token_accept_declare_locked(pend, enonce_used);
-
+		rc = token_accept_declare_relock(pend, enonce_used);
+		mutex_unlock(&jd_lock);
 		if (rc) {
-			mutex_unlock(&jd_lock);
 			checkblock_end();
 			return error_declare(pend->request_id, token_accept_error(rc),
 					     replylen);
 		}
-		if (tip_stable)
+		/* Not under jd_lock, as reading the tip takes stratifier locks */
+		jd_tip_prev(prev_post);
+		tip_stable = !memcmp(prev, prev_post, 32);
+		if (tip_stable) {
+			mutex_lock(&jd_lock);
 			coalesce_note_locked(thash, enonce_used, now);
-		mutex_unlock(&jd_lock);
+			mutex_unlock(&jd_lock);
+		}
 	}
 	checkblock_end();
 
@@ -1778,6 +1849,7 @@ static uint8_t *session_accept_declare_skip_check(struct sv2_jd_pending *pend,
 						  size_t *replylen)
 {
 	uint8_t enonce_used = SV2_JD_DEFAULT_ENONCE_LEN;
+	int rc;
 
 	if (!derive_coinbase_enonce_len(pend->coinbase_tx_prefix,
 					pend->coinbase_tx_prefix_len,
@@ -1786,8 +1858,7 @@ static uint8_t *session_accept_declare_skip_check(struct sv2_jd_pending *pend,
 
 	ensure_lock();
 	mutex_lock(&jd_lock);
-	int rc = token_accept_declare_locked(pend, enonce_used);
-
+	rc = token_accept_declare_relock(pend, enonce_used);
 	if (rc) {
 		mutex_unlock(&jd_lock);
 		return error_declare(pend->request_id, token_accept_error(rc),
@@ -1828,10 +1899,7 @@ static uint8_t *start_declare_validation(struct sv2_jd_pending *pend_src,
 	bool session_skip = false;
 
 	*replylen = 0;
-	coalesced = try_coalesce_declare(pend_src, replylen);
-	if (coalesced)
-		return coalesced;
-
+	/* Checked first, as it saves hashing the whole template to coalesce */
 	ensure_lock();
 	mutex_lock(&jd_lock);
 	HASH_FIND_I64(jd_clients, &pend_src->client_id, c);
@@ -1840,6 +1908,10 @@ static uint8_t *start_declare_validation(struct sv2_jd_pending *pend_src,
 	mutex_unlock(&jd_lock);
 	if (session_skip)
 		return session_accept_declare_skip_check(pend_src, replylen);
+
+	coalesced = try_coalesce_declare(pend_src, replylen);
+	if (coalesced)
+		return coalesced;
 
 	if (!checkblock_try_begin()) {
 		LOGNOTICE("SV2 JD checkBlock busy (inflight cap %d) client %"PRId64
@@ -2803,9 +2875,11 @@ static uint8_t *handle_provide_missing_success(struct sv2_jd_client *c,
 {
 	struct sv2_provide_missing_transactions_success ok;
 	struct sv2_jd_pending pend_copy;
-	bool found = false;
-	uint16_t nstill;
+	bool found = false, stored;
+	uint16_t nstill, i;
 	uint16_t still[SV2_MAX_JD_TXNS];
+	uint8_t *hashes, **copies;
+	bool *matched;
 	int pi;
 
 	if (!c->setup_ok)
@@ -2831,17 +2905,50 @@ static uint8_t *handle_provide_missing_success(struct sv2_jd_client *c,
 			break;
 		}
 	}
+	mutex_unlock(&jd_lock);
 	if (!found) {
-		mutex_unlock(&jd_lock);
 		LOGINFO("SV2 JD ProvideMissing success with no pending declare client %"PRId64
 			" req=%u", c->client_id, ok.request_id);
 		sv2_provide_missing_tx_success_free(&ok);
 		return NULL;
 	}
-	if (!pending_store_matching_txs(&pend_copy, ok.transactions, ok.tx_lens,
-					ok.tx_count)) {
+
+	/* The pending is ours now, so up to 4 MiB of transactions can be hashed,
+	 * matched and copied for the cache without holding jd_lock */
+	hashes = ckzalloc((size_t)(ok.tx_count ? ok.tx_count : 1) * 32);
+	matched = ckzalloc((size_t)(ok.tx_count ? ok.tx_count : 1) * sizeof(*matched));
+	copies = ckzalloc((size_t)(ok.tx_count ? ok.tx_count : 1) * sizeof(*copies));
+	for (i = 0; i < ok.tx_count; i++) {
+		if (ok.transactions[i] && ok.tx_lens[i])
+			gen_hash((uchar *)ok.transactions[i], hashes + (size_t)i * 32,
+				 (int)ok.tx_lens[i]);
+	}
+	stored = pending_store_matching_txs(&pend_copy, ok.transactions, ok.tx_lens,
+					    hashes, matched, ok.tx_count);
+	if (stored) {
+		for (i = 0; i < ok.tx_count; i++) {
+			if (!matched[i])
+				continue;
+			copies[i] = ckalloc(ok.tx_lens[i]);
+			memcpy(copies[i], ok.transactions[i], ok.tx_lens[i]);
+		}
+		/* Cache them for later declares */
+		mutex_lock(&jd_lock);
+		for (i = 0; i < ok.tx_count; i++) {
+			if (copies[i] && cache_put_tx_locked(copies[i], ok.tx_lens[i],
+							     hashes + (size_t)i * 32))
+				copies[i] = NULL;
+		}
 		mutex_unlock(&jd_lock);
-		sv2_provide_missing_tx_success_free(&ok);
+		/* Those the cache didn't take */
+		for (i = 0; i < ok.tx_count; i++)
+			dealloc(copies[i]);
+	}
+	dealloc(copies);
+	dealloc(matched);
+	dealloc(hashes);
+	sv2_provide_missing_tx_success_free(&ok);
+	if (!stored) {
 		free_jd_pending_fields(&pend_copy);
 		LOGNOTICE("SV2 JD ProvideMissing transaction bytes exceed policy "
 			  "client %"PRId64" req=%u", c->client_id,
@@ -2849,8 +2956,6 @@ static uint8_t *handle_provide_missing_success(struct sv2_jd_client *c,
 		return error_declare(pend_copy.request_id, "invalid-template", replylen);
 	}
 	nstill = pending_collect_missing(&pend_copy, still, SV2_MAX_JD_TXNS);
-	mutex_unlock(&jd_lock);
-	sv2_provide_missing_tx_success_free(&ok);
 
 	if (nstill > 0) {
 		struct sv2_provide_missing_transactions pm;

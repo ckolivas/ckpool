@@ -15,6 +15,51 @@ void logmsg(int __maybe_unused loglevel, const char __maybe_unused *fmt, ...)
 {
 }
 
+/* A session that has passed checkBlock never needs these */
+ckmsgq_t *create_ckmsgqs(const char __maybe_unused *name, const void __maybe_unused *func,
+			 const int __maybe_unused count)
+{
+	abort();
+}
+
+bool _ckmsgq_add(ckmsgq_t __maybe_unused *ckmsgq, void __maybe_unused *data,
+		 bool __maybe_unused head, const char __maybe_unused *file,
+		 const char __maybe_unused *func, const int __maybe_unused line)
+{
+	abort();
+}
+
+int mining_ipc_service_ready(mining_ipc_service __maybe_unused *svc)
+{
+	abort();
+}
+
+int mining_ipc_check_block(mining_ipc_service __maybe_unused *svc,
+			   const unsigned char __maybe_unused *block,
+			   size_t __maybe_unused block_len,
+			   const mining_block_check_options __maybe_unused *options,
+			   int __maybe_unused *valid, char __maybe_unused *reason,
+			   size_t __maybe_unused reason_sz, char __maybe_unused *debug,
+			   size_t __maybe_unused debug_sz)
+{
+	abort();
+}
+
+void connector_sv2_send_plain(int64_t __maybe_unused client_id, uint8_t *plain,
+			      size_t __maybe_unused plainlen)
+{
+	free(plain);
+}
+
+/* No tip known */
+bool stratifier_sv2_tip_for_jd(uint32_t __maybe_unused *version_out,
+			       uint32_t __maybe_unused *ntime_out,
+			       uint32_t __maybe_unused *nbits_out,
+			       uint8_t __maybe_unused prevhash_header[32])
+{
+	return false;
+}
+
 static struct sv2_jd_token *allocate_token(int64_t client)
 {
 	struct sv2_jd_token *tok = ckzalloc(sizeof(*tok));
@@ -52,11 +97,23 @@ static struct sv2_jd_pending pending_for(struct sv2_jd_token *tok, uint32_t vers
 	return p;
 }
 
+/* As the declare paths do: the commitment is built without jd_lock held */
+static int accept_declare(struct sv2_jd_pending *p, uint8_t enonce_len)
+{
+	int rc;
+
+	ensure_lock();
+	mutex_lock(&jd_lock);
+	rc = token_accept_declare_relock(p, enonce_len);
+	mutex_unlock(&jd_lock);
+	return rc;
+}
+
 static struct sv2_jd_token *declare(struct sv2_jd_token *tok, uint32_t version)
 {
 	struct sv2_jd_pending p = pending_for(tok, version);
 
-	assert(token_accept_declare_locked(&p, 8) == 0);
+	assert(accept_declare(&p, 8) == 0);
 	tok = find_token_locked(p.token, p.token_len);
 	assert(tok && tok->latest_snapshot);
 	free_jd_pending_fields(&p);
@@ -106,7 +163,7 @@ static void check_custom_binding(void)
 	cb.outputs_len = sizeof(outputs);
 	assert(sv2_cb_declare_parts(&cb, &p.coinbase_tx_prefix, &p.coinbase_tx_prefix_len,
 		&p.coinbase_tx_suffix, &p.coinbase_tx_suffix_len));
-	assert(token_accept_declare_locked(&p, 8) == 0);
+	assert(accept_declare(&p, 8) == 0);
 	req.mining_job_token_len = p.token_len;
 	memcpy(req.mining_job_token, p.token, p.token_len);
 	assert(sv2_jd_custom_matches(&req, 8));
@@ -143,7 +200,20 @@ static void check_custom_binding(void)
 		local.wtxid_count = 2;
 		local.tx_raws = raws;
 		local.tx_lens = lens;
-		token_commit_custom(&local);
+		{
+			struct sv2_jd_pending lp = {0};
+			struct sv2_jd_commit cm;
+
+			lp.coinbase_tx_prefix = local.coinbase_tx_prefix;
+			lp.coinbase_tx_prefix_len = local.coinbase_tx_prefix_len;
+			lp.coinbase_tx_suffix = local.coinbase_tx_suffix;
+			lp.coinbase_tx_suffix_len = local.coinbase_tx_suffix_len;
+			lp.wtxid_count = local.wtxid_count;
+			lp.tx_raws = raws;
+			lp.tx_lens = lens;
+			pending_commit_custom(&lp, local.enonce_len, &cm);
+			token_set_commit(&local, &cm);
+		}
 		assert(local.coinbase_path_len == 2);
 		sol.extranonce_len = 8;
 		memcpy(sol.extranonce, enonce, 8);
@@ -227,6 +297,102 @@ static void check_metadata_pressure(void)
 	assert(!jd_tokens && !jd_token_count && !jd_token_snapshot_bytes);
 }
 
+/* New material needs a commitment, which is built without jd_lock, but an
+ * identical redeclare reuses the old one, needing none */
+static void check_needs_commit(void)
+{
+	struct sv2_jd_token *tok = allocate_token(5);
+	struct sv2_jd_pending p = pending_for(tok, 1);
+
+	ensure_lock();
+	mutex_lock(&jd_lock);
+	assert(token_accept_declare_locked(&p, 8, NULL) == TOKEN_NEEDS_COMMIT);
+	assert(!tok->declared && !tok->snapshot_bytes && p.tx_raws);
+	mutex_unlock(&jd_lock);
+	assert(accept_declare(&p, 8) == 0 && tok->declared);
+	free_jd_pending_fields(&p);
+	p = pending_for(tok, 1);
+	mutex_lock(&jd_lock);
+	assert(token_accept_declare_locked(&p, 8, NULL) == 0);
+	mutex_unlock(&jd_lock);
+	free_jd_pending_fields(&p);
+	sv2_jd_drop_client(5);
+}
+
+/* A coalesced declare also builds its commitment without jd_lock, and only
+ * accepts if the validated template is still cached afterwards */
+static void check_coalesce(void)
+{
+	struct sv2_jd_token *tok = allocate_token(6);
+	struct sv2_jd_pending p = pending_for(tok, 2);
+	uint8_t prev[32], thash[32], *reply;
+	size_t rlen = 0;
+
+	ensure_lock();
+	jd_tip_prev(prev);
+	template_hash(&p, prev, thash);
+	reply = try_coalesce_declare(&p, &rlen);
+	assert(!reply && !tok->declared);
+	mutex_lock(&jd_lock);
+	coalesce_note_locked(thash, 8, time(NULL));
+	mutex_unlock(&jd_lock);
+	reply = try_coalesce_declare(&p, &rlen);
+	assert(reply && rlen && reply[2] == SV2_MSG_DECLARE_MINING_JOB_SUCCESS);
+	assert(tok->declared && tok->enonce_len == 8);
+	free(reply);
+	free_jd_pending_fields(&p);
+	sv2_jd_on_tip_change();
+	sv2_jd_drop_client(6);
+}
+
+/* Provided transactions are hashed, matched and cached without jd_lock, then
+ * a session that has passed checkBlock accepts the declare */
+static void check_provide_missing(void)
+{
+	struct sv2_provide_missing_transactions_success ok = {0};
+	struct sv2_jd_client *c;
+	struct sv2_jd_pending p;
+	uint8_t tx[64], wtxid[32], *payload, *reply, *txs[1];
+	uint32_t lens[1] = {sizeof(tx)};
+	size_t len, rlen = 0;
+
+	memset(tx, 0x5a, sizeof(tx));
+	gen_hash(tx, wtxid, sizeof(tx));
+	c = client_get(77, true);
+	c->setup_ok = c->full_template = c->checkblock_ok = true;
+	p = pending_for(allocate_token(77), 300);
+	memcpy(p.wtxid_list, wtxid, 32);
+	dealloc(p.tx_raws[0]);
+	p.tx_lens[0] = 0;
+	p.tx_bytes = 0;
+	p.request_id = 5;
+	p.awaiting_missing = true;
+	p.missing = ckalloc(sizeof(*p.missing));
+	p.missing[0] = 0;
+	p.missing_count = 1;
+	ensure_lock();
+	mutex_lock(&jd_lock);
+	pending_declares = ckrealloc(pending_declares, (pending_n + 1) * sizeof(*pending_declares));
+	pending_declares[pending_n++] = p;
+	mutex_unlock(&jd_lock);
+
+	txs[0] = tx;
+	ok.request_id = 5;
+	ok.tx_count = 1;
+	ok.transactions = txs;
+	ok.tx_lens = lens;
+	len = sv2_provide_missing_tx_success_encoded_size(&ok);
+	payload = ckalloc(len);
+	assert(sv2_encode_provide_missing_transactions_success(payload, len, &len, &ok));
+	reply = handle_provide_missing_success(c, payload, len, &rlen);
+	assert(reply && rlen && reply[2] == SV2_MSG_DECLARE_MINING_JOB_SUCCESS);
+	assert(!pending_n && cache_get(wtxid) && cache_get(wtxid)->raw_len == sizeof(tx));
+	free(reply);
+	dealloc(payload);
+	client_put(c);
+	sv2_jd_drop_client(77);
+}
+
 int main(void)
 {
 	struct sv2_jd_token *first, *latest, *other, *t, *tmp;
@@ -270,7 +436,7 @@ int main(void)
 	/* Invalid replacement must leave all successfully declared work intact. */
 	p = pending_for(latest, 200);
 	p.tx_bytes = SV2_JD_MAX_BLOCK_BYTES;
-	assert(token_accept_declare_locked(&p, 8) == 3);
+	assert(accept_declare(&p, 8) == 3);
 	free_jd_pending_fields(&p);
 	assert(jd_token_snapshot_bytes == bytes && latest->latest_snapshot);
 	check_accounting(1, 8);
@@ -283,7 +449,7 @@ int main(void)
 	assert(token_snapshot_may_add_locked(1, credit, credit));
 	assert(!token_snapshot_may_add_locked(1, credit + 1, credit));
 	jd_token_snapshot_bytes += credit;
-	assert(token_accept_declare_locked(&p, 8) == 2);
+	assert(accept_declare(&p, 8) == 2);
 	jd_token_snapshot_bytes = bytes;
 	free_jd_pending_fields(&p);
 	check_accounting(1, 8);
@@ -343,6 +509,9 @@ int main(void)
 	check_custom_binding();
 	check_pinned_snapshot();
 	check_metadata_pressure();
+	check_needs_commit();
+	check_coalesce();
+	check_provide_missing();
 	{
 		struct sv2_jd_client c = {0};
 		struct sv2_setup_connection sc = {0};
