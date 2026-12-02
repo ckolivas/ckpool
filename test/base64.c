@@ -7,6 +7,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "libckpool.h"
 
@@ -56,6 +59,25 @@ static void check_conversions(void)
 	fedisableexcept(FE_DIVBYZERO | FE_INVALID);
 }
 
+/* A peer sending a byte and then nothing must not hold a read forever */
+static void check_read_timeout(void)
+{
+	char buf[8];
+	time_t start;
+	int sv[2];
+
+	check(!socketpair(AF_UNIX, SOCK_STREAM, 0, sv), "socketpair");
+	check(write(sv[1], "x", 1) == 1, "write a byte");
+	start = time(NULL);
+	check(read_length_timeout(sv[0], buf, sizeof(buf), 1) == -1, "short read times out");
+	check(time(NULL) - start <= 2, "within its timeout");
+	check(write(sv[1], "1234567", 7) == 7, "write the rest");
+	check(read_length_timeout(sv[0], buf, 7, 1) == 7 && !memcmp(buf, "1234567", 7),
+	      "complete read");
+	close(sv[0]);
+	close(sv[1]);
+}
+
 int main(void)
 {
 	static const char *bad[] = { "", "A", "AB", "ABC", "A===", "=AAA", "AA=A",
@@ -65,6 +87,7 @@ int main(void)
 	int i, n;
 
 	check_conversions();
+	check_read_timeout();
 
 	/* RFC 4648 test vectors */
 	vector("f", "Zg==");

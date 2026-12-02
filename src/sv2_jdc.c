@@ -970,27 +970,29 @@ static void sess_disconnect(void)
 	sess.rx_len = sess.rx_cap = 0;
 }
 
-/* TCP → Noise NX (certificate verified against the URL authority key). */
-static bool sess_handshake(void)
+/* TCP → Noise NX (certificate verified against the URL authority key), on a
+ * new connection not yet installed in sess. *noise is the caller's to free. */
+static bool sess_handshake(int fd, sv2_noise_session_t **noise)
 {
 	uint8_t act1[64], act2[234];
 
-	sess.noise = sv2_noise_client_session_new(sess.authority);
-	if (!sess.noise) {
+	*noise = sv2_noise_client_session_new(sess.authority);
+	if (!*noise) {
 		LOGWARNING("JDC failed to create a Noise session");
 		return false;
 	}
-	if (!sv2_noise_client_act1(sess.noise, act1) ||
-	    write_socket(sess.fd, act1, 64) != 64) {
+	if (!sv2_noise_client_act1(*noise, act1) ||
+	    write_socket(fd, act1, 64) != 64) {
 		LOGNOTICE("JDC failed to send handshake act1");
 		return false;
 	}
-	if (wait_read_select(sess.fd, 15) < 1 ||
-	    read_length(sess.fd, act2, sizeof(act2)) != (int)sizeof(act2)) {
+	/* 15 seconds for all of it, as a peer sending a byte at a time
+	 * would otherwise keep the read waiting forever */
+	if (read_length_timeout(fd, act2, sizeof(act2), 15) != (int)sizeof(act2)) {
 		LOGNOTICE("JDC failed to read handshake act2");
 		return false;
 	}
-	if (!sv2_noise_client_act2(sess.noise, act2, sizeof(act2))) {
+	if (!sv2_noise_client_act2(*noise, act2, sizeof(act2))) {
 		LOGWARNING("JDC JDS certificate verification failed");
 		return false;
 	}
@@ -2014,7 +2016,15 @@ static bool sess_service(void)
 
 static bool sess_connect(void)
 {
+	sv2_noise_session_t *noise = NULL;
 	bool handshaken;
+	int fd;
+
+	/* Connect and handshake before taking send_lock, as either can block
+	 * on the network and a thread waiting on that lock for a minute
+	 * aborts. Senders see no session until it's installed below. */
+	fd = connect_socket(sess.host, sess.port);
+	handshaken = fd >= 0 && sess_handshake(fd, &noise);
 
 	/* Lifecycle and outbound Noise state share one lock. No old sender may
 	 * observe a half-built replacement session or a reused socket fd. */
@@ -2022,8 +2032,8 @@ static bool sess_connect(void)
 	mutex_lock(&jdc_lock);
 	sess.generation++;
 	mutex_unlock(&jdc_lock);
-	sess.fd = connect_socket(sess.host, sess.port);
-	handshaken = sess.fd >= 0 && sess_handshake();
+	sess.fd = fd;
+	sess.noise = noise;
 	mutex_unlock(&sess.send_lock);
 	if (!handshaken || !sess_setup()) {
 		sess_disconnect();

@@ -631,28 +631,33 @@ static bool connect_proxy(connsock_t *cs, proxy_instance_t *proxy)
 }
 
 /* For some reason notify is buried at various different array depths so use
- * a reentrant function to try and find it. */
-static yyjson_val *find_notify(yyjson_val *val)
+ * a reentrant function to try and find it. The depth is bounded, as the
+ * upstream decides how deeply its arrays nest and each level takes stack. */
+#define MAX_NOTIFY_DEPTH 8
+
+static yyjson_val *__find_notify(yyjson_val *val, const int depth)
 {
-	yyjson_val *ret = NULL;
-	int arr_size, i;
+	yyjson_val *ret = NULL, *arr_val;
+	yyjson_arr_iter iter;
 	const char *entry;
 
-	if (!yyjson_is_arr(val))
+	if (depth > MAX_NOTIFY_DEPTH || !yyjson_is_arr(val))
 		return NULL;
-	arr_size = yyjson_arr_size(val);
-	entry = yyjson_get_str(yyjson_arr_get(val, 0));
+	entry = yyjson_get_str(yyjson_arr_get_first(val));
 	if (cmdmatch(entry, "mining.notify"))
 		return val;
-	for (i = 0; i < arr_size; i++) {
-		yyjson_val *arr_val;
-
-		arr_val = yyjson_arr_get(val, i);
-		ret = find_notify(arr_val);
+	yyjson_arr_iter_init(val, &iter);
+	while ((arr_val = yyjson_arr_iter_next(&iter))) {
+		ret = __find_notify(arr_val, depth + 1);
 		if (ret)
 			break;
 	}
 	return ret;
+}
+
+static yyjson_val *find_notify(yyjson_val *val)
+{
+	return __find_notify(val, 0);
 }
 
 /* Get stored line in the proxy linked list of messages if any exist or NULL */
@@ -3070,8 +3075,8 @@ static bool sv2_proxy_handshake(proxy_instance_t *proxi, connsock_t *cs)
 		LOGNOTICE("SV2 proxy %d failed to send handshake act1", proxi->id);
 		return false;
 	}
-	if (wait_read_select(cs->fd, 15) < 1 ||
-	    read_length(cs->fd, act2, sizeof(act2)) != (int)sizeof(act2)) {
+	/* All of it within 15 seconds, however slowly it trickles in */
+	if (read_length_timeout(cs->fd, act2, sizeof(act2), 15) != (int)sizeof(act2)) {
 		LOGNOTICE("SV2 proxy %d failed to read handshake act2", proxi->id);
 		return false;
 	}

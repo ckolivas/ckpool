@@ -1030,6 +1030,33 @@ int wait_read_select(int sockd, float timeout)
 	return ret;
 }
 
+/* Read exactly len bytes, giving up after timeout seconds in all, however
+ * slowly they trickle in. Returns len, or -1 on failure or timeout. */
+int read_length_timeout(int sockd, void *buf, int len, int timeout)
+{
+	tv_t start, now;
+	int ret, ofs = 0;
+
+	if (unlikely(len < 1 || sockd < 0))
+		return -1;
+	tv_time(&start);
+	while (ofs < len) {
+		double left;
+
+		tv_time(&now);
+		left = timeout - tvdiff(&now, &start);
+		if (left <= 0 || wait_read_select(sockd, left) < 1)
+			return -1;
+		ret = recv(sockd, buf + ofs, len - ofs, MSG_DONTWAIT);
+		if (ret == 0 || (ret < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
+				 errno != EINTR))
+			return -1;
+		if (ret > 0)
+			ofs += ret;
+	}
+	return len;
+}
+
 int read_length(int sockd, void *buf, int len)
 {
 	int ret, ofs = 0;
