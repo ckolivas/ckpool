@@ -16,6 +16,7 @@
 #include <sys/types.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <float.h>
 #include <math.h>
 #include <string.h>
 #include <unistd.h>
@@ -8094,9 +8095,9 @@ static bool parse_submit(stratum_instance_t *client, yyjson_mut_val *params_val,
 			 enum share_err *err_code)
 {
 	bool share = false, result = false, invalid = true, submit = false, stale = false;
-	bool stale_credit = false;
+	bool stale_credit = false, wb_proxy = false;
 	const char *workername, *job_id, *ntime, *version_mask;
-	double diff = client->diff, wdiff = 0, sdiff = -1;
+	double diff = client->diff, wdiff = 0, sdiff = -1, network_diff = DBL_MAX;
 	char hexhash[68] = {}, sharehash[32], cdfield[64];
 	user_instance_t *user = client->user_instance;
 	char *fname = NULL, *nonce, *nonce2;
@@ -8178,12 +8179,22 @@ static bool parse_submit(stratum_instance_t *client, yyjson_mut_val *params_val,
 
 	wb = get_workbase(sdata, id);
 	if (unlikely(!wb)) {
-		id = sdata->current_workbase->id;
+		workbase_t *cur;
+
 		err = SE_INVALID_JOBID;
 		strncpy(idstring, job_id, 19);
-		ASPRINTF(&fname, "%s.sharelog", sdata->current_workbase->logdir);
+		/* The current workbase can be replaced, or in proxy mode be
+		 * none, at any time */
+		ck_rlock(&sdata->workbase_lock);
+		cur = sdata->current_workbase;
+		if (likely(cur)) {
+			id = cur->id;
+			ASPRINTF(&fname, "%s.sharelog", cur->logdir);
+		}
+		ck_runlock(&sdata->workbase_lock);
 		goto out_nowb;
 	}
+	wb_proxy = wb->proxy;
 	wdiff = wb->diff;
 	strncpy(idstring, wb->idstring, 20);
 	ASPRINTF(&fname, "%s.sharelog", wb->logdir);
@@ -8259,7 +8270,11 @@ no_stale:
 out_submit:
 	if (sdiff >= wdiff)
 		submit = true;
-	if (unlikely(sdiff >= sdata->current_workbase->network_diff)) {
+	ck_rlock(&sdata->workbase_lock);
+	if (likely(sdata->current_workbase))
+		network_diff = sdata->current_workbase->network_diff;
+	ck_runlock(&sdata->workbase_lock);
+	if (unlikely(sdiff >= network_diff)) {
 		/* Make sure we always submit any possible block solve */
 		LOGWARNING("Submitting possible block solve share diff %lf !", sdiff);
 		submit = true;
@@ -8300,7 +8315,8 @@ out_nowb:
 
 	/* Submit share to upstream pool in proxy mode. We submit valid and
 	 * stale shares and filter out the rest. */
-	if (wb && wb->proxy && submit) {
+	/* wb may have gone since put_workbase() */
+	if (wb_proxy && submit) {
 		LOGINFO("Submitting share upstream: %s", hexhash);
 		submit_share(client, id, nonce2, ntime, nonce, version_mask32);
 	}
@@ -8332,7 +8348,7 @@ out_nowb:
 		"address", client->address,
 		"agent", client->useragent);
 
-	if (ckpool.logshares) {
+	if (ckpool.logshares && fname) {
 		fp = fopen(fname, "ae");
 		if (likely(fp)) {
 			if (unlikely(!yyjson_mut_write_fp(fp, doc, YYJSON_WRITE_NEWLINE_AT_END, NULL, NULL)))
