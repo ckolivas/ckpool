@@ -359,6 +359,8 @@ int64_t connector_newclientid(void)
 
 /* Accepts incoming connections on the server socket and generates client
  * instances */
+static int invalidate_client(cdata_t *cdata, client_instance_t *client);
+
 static int accept_client(cdata_t *cdata, const int epfd, const uint64_t server)
 {
 	int fd, port, no_clients, sockd;
@@ -537,26 +539,30 @@ static int accept_client(cdata_t *cdata, const int epfd, const uint64_t server)
 	}
 #endif
 
-	ck_wlock(&cdata->lock);
-	client->id = cdata->client_ids++;
-	HASH_ADD_I64(cdata->clients, id, client);
-	cdata->nfds++;
-	ck_wunlock(&cdata->lock);
-
-	/* We increase the ref count on this client as epoll creates a pointer
-	 * to it. We drop that reference when the socket is closed which
-	 * removes it automatically from the epoll list. */
-	__inc_instance_ref(client);
+	/* Fully set up before other threads can find it in the table */
 	client->fd = fd;
 	client->accept_time = time(NULL);
 	optlen = sizeof(client->sendbufsize);
 	getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &client->sendbufsize, &optlen);
 	LOGDEBUG("Client sendbufsize detected as %d", client->sendbufsize);
 
+	ck_wlock(&cdata->lock);
+	client->id = cdata->client_ids++;
+	/* We increase the ref count on this client as epoll creates a pointer
+	 * to it. We drop that reference when the client is dropped, removing
+	 * it from the epoll list. */
+	__inc_instance_ref(client);
+	HASH_ADD_I64(cdata->clients, id, client);
+	cdata->nfds++;
+	ck_wunlock(&cdata->lock);
+
 	event.data.u64 = client->id;
 	event.events = EPOLLIN | EPOLLRDHUP | EPOLLONESHOT;
 	if (unlikely(epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &event) < 0)) {
 		LOGERR("Failed to epoll_ctl add in accept_client");
+		/* Drop it properly rather than leave it in the table */
+		inc_instance_ref(cdata, client);
+		invalidate_client(cdata, client);
 		dec_instance_ref(cdata, client);
 		return 0;
 	}
@@ -572,8 +578,12 @@ static int __drop_client(cdata_t *cdata, client_instance_t *client)
 		goto out;
 	client->invalid = true;
 	ret = client->fd;
-	/* Closing the fd will automatically remove it from the epoll list */
-	Close(client->fd);
+	/* Stop its events and shut the connection down now, but only close
+	 * the fd once no reference to the client is left, when it's recycled.
+	 * Closed now, a new client could be given the same fd while another
+	 * thread still reads or writes it for this one. */
+	epoll_ctl(cdata->epfd, EPOLL_CTL_DEL, client->fd, NULL);
+	shutdown(client->fd, SHUT_RDWR);
 	HASH_DEL(cdata->clients, client);
 	DL_APPEND2(cdata->dead_clients, client, dead_prev, dead_next);
 	/* This is the reference to this client's presence in the
@@ -654,19 +664,27 @@ static void stratifier_drop_client(const client_instance_t *client)
  * regularly but keep the instances in a linked list until their ref count
  * drops to zero when we can remove them lazily. Client must hold a reference
  * count. */
+static void cull_dead_clients(cdata_t *cdata);
+
 static int finish_invalidate_client(cdata_t *cdata, client_instance_t *client,
 				    int ret)
 {
-	client_instance_t *dead, *tmp;
-
 	ret = finish_drop_client(client, ret);
 	if ((!ckpool.passthrough || ckpool.node) && !client->passthrough)
 		stratifier_drop_client(client);
 	if (ckpool.passthrough)
 		generator_drop_client(client);
+	cull_dead_clients(cdata);
 
-	/* Cull old unused clients lazily when there are no more reference
-	 * counts for them. */
+	return ret;
+}
+
+/* Recycle dropped clients once there are no more reference counts for them,
+ * only then closing their fds. */
+static void cull_dead_clients(cdata_t *cdata)
+{
+	client_instance_t *dead, *tmp;
+
 	ck_wlock(&cdata->lock);
 	DL_FOREACH_SAFE2(cdata->dead_clients, dead, tmp, dead_next) {
 		if (!dead->ref) {
@@ -681,8 +699,6 @@ static int finish_invalidate_client(cdata_t *cdata, client_instance_t *client,
 		}
 	}
 	ck_wunlock(&cdata->lock);
-
-	return ret;
 }
 
 static int invalidate_client(cdata_t *cdata, client_instance_t *client)
@@ -1087,6 +1103,12 @@ static bool parse_client_msg_sv2(cdata_t *cdata, client_instance_t *client)
 	}
 	dealloc(frames);
 	dealloc(frame_lens);
+	/* Handling a frame recreates the SV2 or JD client if it's gone, so if
+	 * this client was dropped while we were, nothing would drop that again.
+	 * Its drop happens after it's marked invalid, so either that drop or
+	 * this one comes after anything recreated here. */
+	if (unlikely(__atomic_load_n(&client->invalid, __ATOMIC_ACQUIRE)) && !ckpool.passthrough)
+		sv2_drop_id(client->id, client->sv2, client->sv2_jd, false);
 	return true;
 }
 
@@ -1563,6 +1585,10 @@ static void reap_idle_clients(cdata_t *cdata)
 		finish_invalidate_client(cdata, client, fd);
 		dec_instance_ref(cdata, client);
 	}
+	/* Dropped clients are otherwise only recycled, closing their fds, when
+	 * another is dropped. The unlocked look is only a hint. */
+	if (cdata->dead_clients)
+		cull_dead_clients(cdata);
 }
 
 static void expire_redirector_shares(cdata_t *cdata)
