@@ -1480,13 +1480,13 @@ static uint8_t *handle_open_standard(struct sv2_client *c, const uint8_t *payloa
 	 * (e.g. official tProxy ChannelNotFound on early SetTarget).
 	 *
 	 * Spec §5.3.15: NewMiningJob MUST be the first message after the
-	 * channel has been successfully opened (Open.Success already carries
-	 * the initial target). Order: Success → future job + SNPH → SetTarget.
+	 * channel has been successfully opened. Order: Success → future job +
+	 * SNPH. No SetTarget: Open.Success already carries the initial target,
+	 * and any later change of difficulty sends its own.
 	 */
 	queue_frame(c->client_id, SV2_MSG_OPEN_STANDARD_MINING_CHANNEL_SUCCESS,
 		    false, pbuf, plen);
 	push_pool_job(ch, instance_id, true, NULL, NULL);
-	push_set_target(ch);
 	channel_put(ch); /* drop open-handler pin; table pin remains */
 	*replylen = 0;
 	return NULL;
@@ -1914,14 +1914,13 @@ static uint8_t *handle_open_extended(struct sv2_client *c, const uint8_t *payloa
 		  ch_id, c->client_id, instance_id, o.user_identity, diff, ch->extranonce_size);
 
 	/*
-	 * Open*.Success before jobs/targets (see handle_open_standard).
+	 * Open*.Success before jobs (see handle_open_standard).
 	 * Spec: New*MiningJob first after open; Open.Success already has target.
 	 */
 	queue_frame(c->client_id, SV2_MSG_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS,
 		    false, pbuf, plen);
 	/* Extended: first job future for SNPH activation consistency */
 	push_pool_job(ch, instance_id, true, NULL, NULL);
-	push_set_target(ch);
 	channel_put(ch); /* drop open-handler pin; table pin remains */
 	*replylen = 0;
 	return NULL;

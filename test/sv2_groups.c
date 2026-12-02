@@ -55,7 +55,7 @@ void logmsg(int __maybe_unused loglevel, const char __maybe_unused *fmt, ...)
 
 static uint32_t ack_last_seq, ack_count;
 static struct sv2_close_channel closed;
-static unsigned int close_count;
+static unsigned int close_count, set_targets;
 
 void connector_sv2_send_plain(int64_t client_id, uint8_t *plain, size_t plainlen)
 {
@@ -83,6 +83,7 @@ void connector_sv2_send_plain(int64_t client_id, uint8_t *plain, size_t plainlen
 		return;
 	}
 	if (frame.msg_type == SV2_MSG_SET_TARGET) {
+		set_targets++;
 		free(plain);
 		return;
 	}
@@ -791,11 +792,16 @@ static void check_close_idle(void)
 	int64_t instance;
 
 	setup_client(1, "192.0.2.1");
+	set_targets = 0;
 	require(open_channel(1, false, 0) == OPENED && open_channel(1, true, 0) == OPENED,
 		"open two channels");
+	/* Open.Success carries the target, so no SetTarget follows it */
+	require(!set_targets, "no SetTarget on open");
 	idle = channel_find_ref(1, SV2_FIRST_CHANNEL_ID);
 	busy = channel_find_ref(1, SV2_FIRST_CHANNEL_ID + 1);
 	instance = idle->instance_id;
+	require(sv2_strat_set_instance_diff(instance, 54321) == 54321 && set_targets == 1,
+		"a new difficulty still sends SetTarget");
 	channel_put(idle);
 	close_count = 0;
 	expected_client = 1;
