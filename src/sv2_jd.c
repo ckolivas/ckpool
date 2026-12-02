@@ -2130,17 +2130,26 @@ static bool extract_first_output_script(const uint8_t *outputs, uint16_t olen,
  *   value > 0 on payout_script → payout_value
  *   value > 0 elsewhere → other_value (diverted / fee / etc.)
  */
-static void account_spendable_out(const uint8_t *payout, uint8_t payout_len,
+/* Most satoshis any output, or all of them together, can hold */
+#define SV2_JD_MAX_MONEY (21000000ULL * 100000000ULL)
+
+/* False if value, or the total so far, is more than can exist, which would
+ * otherwise let other outputs wrap their total round to look like nothing. */
+static bool account_spendable_out(const uint8_t *payout, uint8_t payout_len,
 				  const uint8_t *out_script, uint64_t out_len,
 				  uint64_t value,
 				  uint64_t *payout_value, uint64_t *other_value)
 {
+	if (value > SV2_JD_MAX_MONEY)
+		return false;
 	if (value == 0)
-		return;
+		return true;
 	if (out_len == payout_len && !memcmp(out_script, payout, payout_len))
 		*payout_value += value;
 	else
 		*other_value += value;
+	return *payout_value <= SV2_JD_MAX_MONEY && *other_value <= SV2_JD_MAX_MONEY &&
+	       *payout_value + *other_value <= SV2_JD_MAX_MONEY;
 }
 
 /*
@@ -2240,10 +2249,13 @@ static bool outputs_blob_funds_payout(const uint8_t *blob, uint16_t blob_len,
 		p += 8;
 		if (!sv2_read_compact_size(&p, end, &slen) || !sv2_have_bytes(p, end, slen))
 			return false;
-		account_spendable_out(script, script_len, p, slen, value,
-				      &payout_value, &other_value);
+		if (!account_spendable_out(script, script_len, p, slen, value,
+					   &payout_value, &other_value))
+			return false;
 		p += slen;
 	}
+	if (p != end)
+		return false;
 	return payout_rule_ok(payout_value, other_value);
 }
 
@@ -2294,8 +2306,9 @@ static bool coinbase_tx_funds_payout(const uint8_t *tx, size_t len,
 		p += 8;
 		if (!sv2_read_compact_size(&p, end, &n) || !sv2_have_bytes(p, end, n))
 			return false;
-		account_spendable_out(script, script_len, p, n, value,
-				      &payout_value, &other_value);
+		if (!account_spendable_out(script, script_len, p, n, value,
+					   &payout_value, &other_value))
+			return false;
 		p += n;
 	}
 	/* The whole transaction must be accounted for, so bytes this parse

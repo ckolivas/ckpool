@@ -411,6 +411,33 @@ static void check_payout_extranonce(void)
 	assert(!pending_funds_payout(&pend, conf, NULL));
 }
 
+/* Other outputs adding up to 2^64 must not wrap round to nothing, and no
+ * output may hold more than can exist */
+static void check_output_overflow(void)
+{
+	uint8_t pool[22] = {0x00, 0x14, 1, 2, 3}, thief[22] = {0x00, 0x14, 9, 9, 9};
+	uint8_t blob[128], *p = blob;
+
+	*p++ = 3;
+	p = put_output(p, 5000000000ULL, pool, sizeof(pool));
+	p = put_output(p, 1ULL << 63, thief, sizeof(thief));
+	p = put_output(p, 1ULL << 63, thief, sizeof(thief));
+	assert(!outputs_blob_funds_payout(blob, p - blob, pool, sizeof(pool)));
+
+	p = blob;
+	*p++ = 1;
+	p = put_output(p, 21000000ULL * 100000000ULL + 1, pool, sizeof(pool));
+	assert(!outputs_blob_funds_payout(blob, p - blob, pool, sizeof(pool)));
+
+	p = blob;
+	*p++ = 1;
+	p = put_output(p, 5000000000ULL, pool, sizeof(pool));
+	assert(outputs_blob_funds_payout(blob, p - blob, pool, sizeof(pool)));
+	/* The whole list must be read */
+	*p++ = 0;
+	assert(!outputs_blob_funds_payout(blob, p - blob, pool, sizeof(pool)));
+}
+
 /* New material needs a commitment, which is built without jd_lock, but an
  * identical redeclare reuses the old one, needing none */
 static void check_needs_commit(void)
@@ -624,6 +651,7 @@ int main(void)
 	check_pinned_snapshot();
 	check_metadata_pressure();
 	check_payout_extranonce();
+	check_output_overflow();
 	check_needs_commit();
 	check_coalesce();
 	check_provide_missing();
