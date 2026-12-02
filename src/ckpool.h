@@ -310,6 +310,9 @@ struct ckpool_instance {
 	 * job declaration. Presence enables the JD client for that upstream and
 	 * requires an SV2 proxyurl plus a mining IPC socket. */
 	char **proxyjds;
+	/* Entries in proxyjds, the proxies in the config, as proxies added
+	 * later have ids beyond it. Read with proxy_jds(). */
+	int proxyjds_count;
 
 	/* Passthrough redirect options */
 	int redirecturls;
@@ -354,6 +357,15 @@ struct ckpool_instance {
 	bool *server_sv2_jd;
 #endif
 };
+
+/* The JD server url of proxy id, if it has one. Only proxies from the config
+ * can, and proxies added later have ids beyond those. */
+static inline const char *proxy_jds(const int id)
+{
+	if (id < 0 || id >= ckpool.proxyjds_count || !ckpool.proxyjds)
+		return NULL;
+	return ckpool.proxyjds[id];
+}
 
 enum stratum_msgtype {
 	SM_RECONNECT = 0,

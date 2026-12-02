@@ -3108,9 +3108,9 @@ static bool sv2_proxy_handshake(proxy_instance_t *proxi, connsock_t *cs)
  */
 static bool sv2_proxy_wants_work_selection(const proxy_instance_t *proxi)
 {
-	if (proxi->subid || proxi->id < 0 || proxi->id >= ckpool.proxies)
+	if (proxi->subid)
 		return false;
-	return ckpool.proxyjds && ckpool.proxyjds[proxi->id];
+	return proxy_jds(proxi->id);
 }
 
 static bool sv2_proxy_setup(proxy_instance_t *proxi, connsock_t *cs)
@@ -5386,6 +5386,13 @@ static void add_userproxy(gdata_t *gdata, const int userid,
 	prepare_proxy(proxy);
 }
 
+/* What follows a command and its separator, or nothing if the message is
+ * no longer than that */
+static char *cmd_arg(char *buf, const size_t len)
+{
+	return strlen(buf) > len ? buf + len : buf + strlen(buf);
+}
+
 static void parse_addproxy(gdata_t *gdata, const int sockd, const char *buf)
 {
 	char *url = NULL, *auth = NULL, *pass = NULL;
@@ -5885,21 +5892,21 @@ retry:
 	} else if (cmdmatch(buf, "list")) {
 		send_list(gdata, umsg->sockd);
 	} else if (cmdmatch(buf, "sublist")) {
-		send_sublist(gdata, umsg->sockd, buf + 8);
+		send_sublist(gdata, umsg->sockd, cmd_arg(buf, 8));
 	} else if (cmdmatch(buf, "addproxy")) {
-		parse_addproxy(gdata, umsg->sockd, buf + 9);
+		parse_addproxy(gdata, umsg->sockd, cmd_arg(buf, 9));
 	} else if (cmdmatch(buf, "delproxy")) {
-		parse_delproxy(gdata, umsg->sockd, buf + 9);
+		parse_delproxy(gdata, umsg->sockd, cmd_arg(buf, 9));
 	} else if (cmdmatch(buf, "enableproxy")) {
-		parse_ableproxy(gdata, umsg->sockd, buf + 12, false);
+		parse_ableproxy(gdata, umsg->sockd, cmd_arg(buf, 12), false);
 	} else if (cmdmatch(buf, "disableproxy")) {
-		parse_ableproxy(gdata, umsg->sockd, buf + 13, true);
+		parse_ableproxy(gdata, umsg->sockd, cmd_arg(buf, 13), true);
 	} else if (cmdmatch(buf, "proxystats")) {
-		parse_proxystats(gdata, umsg->sockd, buf + 11);
+		parse_proxystats(gdata, umsg->sockd, cmd_arg(buf, 11));
 	} else if (cmdmatch(buf, "subproxystats")) {
 		send_subproxystats(gdata, umsg->sockd);
 	} else if (cmdmatch(buf, "globaluser")) {
-		parse_globaluser(gdata, buf + 11);
+		parse_globaluser(gdata, cmd_arg(buf, 11));
 	} else if (cmdmatch(buf, "reconnect")) {
 		goto reconnect;
 	} else if (cmdmatch(buf, "submitblock:")) {
@@ -5912,6 +5919,11 @@ retry:
 			LOGWARNING("Got too short submitblock message");
 			goto retry;
 		}
+		/* Only node mode has a bitcoind */
+		if (unlikely(!cs)) {
+			LOGWARNING("No bitcoind to submit a block to");
+			goto retry;
+		}
 		LOGNOTICE("Submitting likely block solve share from upstream pool");
 		ret = submit_block(cs, buf + 12 + 64 + 1) > 0;
 		memset(buf + 12 + 64, 0, 1);
@@ -5922,6 +5934,8 @@ retry:
 			LOGWARNING("Got zero length submittxn");
 			goto retry;
 		}
+		if (unlikely(!cs))
+			goto retry;
 		submit_txn(cs, buf + 10);
 	} else if (cmdmatch(buf, "loglevel")) {
 		sscanf(buf, "loglevel=%d", &ckpool.loglevel);
@@ -6051,7 +6065,7 @@ static proxy_instance_t *__add_proxy(gdata_t *gdata, const int id)
 	if (!proxy_parse_sv2_url(proxy)) {
 		LOGWARNING("Disabling proxy %d: invalid SV2 upstream URL %s", id, proxy->url);
 		proxy->disabled = true;
-	} else if (!proxy->sv2 && ckpool.proxyjds && ckpool.proxyjds[id]) {
+	} else if (!proxy->sv2 && proxy_jds(id)) {
 		/*
 		 * Whether a url is SV2 is settled by the authority key in its path,
 		 * which validate_jd_config() cannot check: at config time a keyless

@@ -1439,6 +1439,7 @@ static void parse_proxies(yyjson_val *arr_val, const int arr_size)
 	ckpool.proxyauth = ckzalloc(sizeof(char *) * arr_size);
 	ckpool.proxypass = ckzalloc(sizeof(char *) * arr_size);
 	ckpool.proxyjds = ckzalloc(sizeof(char *) * arr_size);
+	ckpool.proxyjds_count = arr_size;
 	for (i = 0; i < arr_size; i++) {
 		val = yyjson_arr_get(arr_val, i);
 		json_get_configstring(&ckpool.proxyurl[i], val, "url");

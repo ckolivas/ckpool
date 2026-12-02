@@ -54,7 +54,7 @@ bool sv2_jdc_configured(void)
 	if (!ckpool.proxy || !ckpool.proxyjds)
 		return false;
 	for (i = 0; i < ckpool.proxies; i++) {
-		if (ckpool.proxyjds[i])
+		if (proxy_jds(i))
 			return true;
 	}
 	return false;
@@ -2373,7 +2373,7 @@ void sv2_jdc_start(void)
 	sess.fd = -1;
 	sess.proxy_id = -1;
 	for (i = 0; i < ckpool.proxies; i++) {
-		if (ckpool.proxyjds[i]) {
+		if (proxy_jds(i)) {
 			sess.proxy_id = i;
 			break;
 		}
