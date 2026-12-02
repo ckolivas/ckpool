@@ -183,6 +183,11 @@ static void check_pinned_snapshot(void)
 	first->created = time(NULL) - SV2_JD_TOKEN_TTL_DECLARED_SECS - 1;
 	expire_old_tokens_locked(time(NULL));
 	assert(find_token_locked(token, sizeof(token)) == first);
+	/* Only the whole token matches */
+	assert(!find_token_locked(token, sizeof(token) - 1));
+	token[0] ^= 1;
+	assert(!find_token_locked(token, sizeof(token)));
+	token[0] ^= 1;
 	sv2_jd_drop_client(3);
 	assert(find_token_locked(token, sizeof(token)) == first);
 	sv2_jd_unpin_token(token, sizeof(token));

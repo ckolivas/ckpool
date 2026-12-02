@@ -982,7 +982,10 @@ static void assign_enonce1(struct sv2_channel *ch, int64_t client_id, uint32_t c
 	}
 }
 
-static void push_pool_job_standard(struct sv2_channel *ch, bool future_first)
+/* The caller reads instance_id under sv2_lock, since sv2_strat_clear_instance()
+ * can zero ch->instance_id at any time. */
+static void push_pool_job_standard(struct sv2_channel *ch, const int64_t instance_id,
+				   bool future_first)
 {
 	struct sv2_new_mining_job job;
 	struct sv2_set_new_prev_hash ph;
@@ -993,7 +996,7 @@ static void push_pool_job_standard(struct sv2_channel *ch, bool future_first)
 
 	memset(&job, 0, sizeof(job));
 	memset(&ph, 0, sizeof(ph));
-	if (!stratifier_sv2_merkle_root(ch->instance_id, job.merkle_root, &wb_id,
+	if (!stratifier_sv2_merkle_root(instance_id, job.merkle_root, &wb_id,
 					&version, &ntime, &nbits, ph.prev_hash)) {
 		LOGINFO("SV2 no work for ch %u client %"PRId64, ch->channel_id, ch->client_id);
 		return;
@@ -1034,7 +1037,8 @@ static void push_pool_job_standard(struct sv2_channel *ch, bool future_first)
 }
 
 /* Extended: NewExtendedMiningJob carries coinbase prefix/suffix + merkle path */
-static void push_pool_job_extended(struct sv2_channel *ch, bool future_first)
+static void push_pool_job_extended(struct sv2_channel *ch, const int64_t instance_id,
+				   bool future_first)
 {
 	struct sv2_work_snap snap;
 	struct sv2_new_extended_mining_job ej;
@@ -1045,7 +1049,7 @@ static void push_pool_job_extended(struct sv2_channel *ch, bool future_first)
 	bool rolling;
 	int i;
 
-	if (!stratifier_sv2_snapshot_work(&snap, ch->instance_id)) {
+	if (!stratifier_sv2_snapshot_work(&snap, instance_id)) {
 		LOGINFO("SV2 no work for extended ch %u client %"PRId64,
 			ch->channel_id, ch->client_id);
 		return;
@@ -1114,16 +1118,17 @@ static void push_pool_job_extended(struct sv2_channel *ch, bool future_first)
 		 job_id, snap.wb_id, ch->client_id, ch->channel_id, future_first);
 }
 
-static void push_pool_job(struct sv2_channel *ch, bool future_first)
+static void push_pool_job(struct sv2_channel *ch, const int64_t instance_id,
+			  bool future_first)
 {
 	mutex_lock(&ch->publish_lock);
 	/* New job invalidates old work; flush any pending success batch first
 	 * so sequence numbers stay meaningful to the client. */
 	flush_success_batch(ch);
 	if (ch->standard)
-		push_pool_job_standard(ch, future_first);
+		push_pool_job_standard(ch, instance_id, future_first);
 	else
-		push_pool_job_extended(ch, future_first);
+		push_pool_job_extended(ch, instance_id, future_first);
 	mutex_unlock(&ch->publish_lock);
 }
 
@@ -1180,6 +1185,15 @@ static uint8_t *handle_setup(struct sv2_client *c, const uint8_t *payload,
 	uint8_t pbuf[64];
 	size_t plen = 0;
 
+	/* SetupConnection MUST be the first message (spec §3.6.1), so ignore any
+	 * repeat. Keeping setup_ok and flags fixed once set means a client
+	 * can't change them under its open channels, and lets queued opens and
+	 * the work broadcast read them without racing this. */
+	if (c->setup_ok) {
+		LOGINFO("SV2 client %"PRId64" ignoring repeated SetupConnection",
+			c->client_id);
+		return NULL;
+	}
 	if (!sv2_decode_setup_connection(payload, len, &sc))
 		return NULL;
 	if (sc.protocol != SV2_PROTOCOL_MINING) {
@@ -1395,7 +1409,7 @@ static uint8_t *handle_open_standard(struct sv2_client *c, const uint8_t *payloa
 	 */
 	queue_frame(c->client_id, SV2_MSG_OPEN_STANDARD_MINING_CHANNEL_SUCCESS,
 		    false, pbuf, plen);
-	push_pool_job(ch, true);
+	push_pool_job(ch, instance_id, true);
 	push_set_target(ch);
 	channel_put(ch); /* drop open-handler pin; table pin remains */
 	*replylen = 0;
@@ -1825,7 +1839,7 @@ static uint8_t *handle_open_extended(struct sv2_client *c, const uint8_t *payloa
 	queue_frame(c->client_id, SV2_MSG_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS,
 		    false, pbuf, plen);
 	/* Extended: first job future for SNPH activation consistency */
-	push_pool_job(ch, true);
+	push_pool_job(ch, instance_id, true);
 	push_set_target(ch);
 	channel_put(ch); /* drop open-handler pin; table pin remains */
 	*replylen = 0;
@@ -2686,6 +2700,7 @@ void sv2_strat_on_work_update(bool clean)
 {
 	struct sv2_channel *ch, *tmp;
 	struct sv2_channel **list = NULL;
+	int64_t *iids = NULL;
 	struct sv2_client *cl;
 	int n = 0, i;
 	uint8_t tip_prev[32];
@@ -2713,6 +2728,10 @@ void sv2_strat_on_work_update(bool clean)
 
 	ensure_lock();
 	mutex_lock(&sv2_lock);
+	if (HASH_COUNT(sv2_channels)) {
+		list = ckalloc(HASH_COUNT(sv2_channels) * sizeof(*list));
+		iids = ckalloc(HASH_COUNT(sv2_channels) * sizeof(*iids));
+	}
 	HASH_ITER(hh, sv2_channels, ch, tmp) {
 		bool work_selection = false;
 
@@ -2737,9 +2756,12 @@ void sv2_strat_on_work_update(bool clean)
 		 */
 		if (work_selection && !tip_changed)
 			continue;
+		/* Its session was cleared, so there's no work to send */
+		if (!ch->instance_id)
+			continue;
 
 		ch->refs++;
-		list = ckrealloc(list, (n + 1) * sizeof(*list));
+		iids[n] = ch->instance_id;
 		list[n++] = ch;
 	}
 	mutex_unlock(&sv2_lock);
@@ -2754,11 +2776,11 @@ void sv2_strat_on_work_update(bool clean)
 	 * against the last SetNewPrevHash context without a flush.
 	 */
 	for (i = 0; i < n; i++) {
-		if (list[i]->instance_id)
-			push_pool_job(list[i], tip_changed);
+		push_pool_job(list[i], iids[i], tip_changed);
 		channel_put(list[i]);
 	}
 	dealloc(list);
+	dealloc(iids);
 }
 
 /* Connected client/channel gauges for pool.status (one JSON object line). */

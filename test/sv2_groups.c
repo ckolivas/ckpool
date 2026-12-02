@@ -106,6 +106,18 @@ void connector_sv2_send_plain(int64_t client_id, uint8_t *plain, size_t plainlen
 
 static bool drop_during_open, fail_open;
 static int64_t last_instance;
+/* Instances that work was looked up for, to see which channels got jobs */
+static int64_t pushed[64];
+static unsigned int npushed, tip_changes;
+static bool recording;
+
+static void note_push(int64_t instance_id)
+{
+	if (!recording)
+		return;
+	require(npushed < sizeof(pushed) / sizeof(pushed[0]), "push record space");
+	pushed[npushed++] = instance_id;
+}
 static bool identity_resolved = true;
 /* Queued work is only run when a test asks for it */
 static struct {
@@ -176,16 +188,18 @@ bool stratifier_sv2_alloc_enonce1(uint8_t *out, int len)
 
 /* No live pool work is needed to inspect Open.Success. */
 bool stratifier_sv2_snapshot_work(struct sv2_work_snap __maybe_unused *out,
-		int64_t __maybe_unused instance_id)
+		int64_t instance_id)
 {
+	note_push(instance_id);
 	return false;
 }
 
-bool stratifier_sv2_merkle_root(int64_t __maybe_unused instance_id,
+bool stratifier_sv2_merkle_root(int64_t instance_id,
 		uint8_t __maybe_unused merkle_root_le[32], int64_t __maybe_unused *wb_id_out,
 		uint32_t __maybe_unused *version_out, uint32_t __maybe_unused *ntime_out,
 		uint32_t __maybe_unused *nbits_out, uint8_t __maybe_unused prevhash_out[32])
 {
+	note_push(instance_id);
 	return false;
 }
 
@@ -216,6 +230,7 @@ static void check_connection(int64_t client_id, bool extended_first)
 	struct sv2_setup_connection setup = {0};
 	struct opened_channel channels[8];
 	uint8_t payload[512], target[32], *p;
+	struct sv2_client *c;
 	size_t len;
 	unsigned int before, i, j;
 	bool extended;
@@ -224,7 +239,12 @@ static void check_connection(int64_t client_id, bool extended_first)
 	setup.min_version = setup.max_version = 2;
 	require(sv2_encode_setup_connection(payload, sizeof(payload), &len, &setup),
 		"encode setup");
-	send_request(SV2_MSG_SETUP_CONNECTION, payload, len, true);
+	/* A connection is only set up once, then can open more channels */
+	c = client_get(client_id, false);
+	if (!c || !c->setup_ok)
+		send_request(SV2_MSG_SETUP_CONNECTION, payload, len, true);
+	if (c)
+		client_put(c);
 	memset(target, 0xff, sizeof(target));
 	for (i = 0; i < 8; i++) {
 		extended = (i % 2 == 0) == extended_first;
@@ -703,6 +723,19 @@ static void check_channel_indexes(void)
 		ch[1][2]->diff == 12345, "cleared instance isn't found");
 	sessions--; /* The stratifier dropped this one, so it won't be closed */
 
+	/* New work goes to every channel except the one without an instance */
+	npushed = tip_changes = 0;
+	recording = true;
+	sv2_strat_on_work_update(true);
+	recording = false;
+	require(tip_changes == 1 && npushed == 11, "work sent to channels with instances");
+	for (i = 0; i < npushed; i++) {
+		require(pushed[i] > 0 && pushed[i] != instance, "work looked up by live instance");
+		for (j = 0; j < i; j++)
+			require(pushed[j] != pushed[i], "each instance looked up once");
+	}
+	check_indexes();
+
 	/* Batches are listed until sent, and only sent once old enough */
 	expected_client = 1;
 	note_share_success(ch[0][0], 1, 1);
@@ -1024,6 +1057,26 @@ static void check_fixed_version(void)
 	ckpool.version_mask = saved;
 }
 
+/* SetupConnection only counts once, so its flags can't change under channels */
+static void check_repeat_setup(void)
+{
+	struct sv2_setup_connection sc = { .min_version = 2, .max_version = 2 };
+	struct sv2_client c = {0};
+	uint8_t payload[512], *reply;
+	size_t len, rlen;
+
+	require(sv2_encode_setup_connection(payload, sizeof(payload), &len, &sc), "encode setup");
+	reply = handle_setup(&c, payload, len, &rlen);
+	require(reply && c.setup_ok && !c.flags && reply[2] == SV2_MSG_SETUP_CONNECTION_SUCCESS,
+		"first setup accepted");
+	free(reply);
+	sc.flags = SV2_FLAG_REQUIRES_STANDARD_JOBS;
+	require(sv2_encode_setup_connection(payload, sizeof(payload), &len, &sc), "encode setup");
+	rlen = 0;
+	reply = handle_setup(&c, payload, len, &rlen);
+	require(!reply && !rlen && c.setup_ok && !c.flags, "repeated setup ignored");
+}
+
 int main(void)
 {
 	const int lengths[][2] = {{4, 8}, {2, 2}, {8, 8}, {8, 2}};
@@ -1051,6 +1104,7 @@ int main(void)
 	check_worker_identities();
 	check_version_rolling();
 	check_fixed_version();
+	check_repeat_setup();
 	check_close_group();
 	puts("sv2_groups: all OK");
 	return 0;
@@ -1098,8 +1152,7 @@ bool stratifier_sv2_submit_share(int64_t __maybe_unused instance_id, int64_t __m
 bool stratifier_sv2_tip_for_jd(uint32_t __maybe_unused *version_out, uint32_t __maybe_unused *ntime_out,
 			       uint32_t __maybe_unused *nbits_out, uint8_t __maybe_unused prevhash_header[32])
 {
-	require(false, "unexpected stratifier_sv2_tip_for_jd");
-	return 0;
+	return false; /* No tip known, so every update is a tip change */
 }
 
 int sv2_jd_client_count(void)
@@ -1110,7 +1163,7 @@ int sv2_jd_client_count(void)
 
 void sv2_jd_on_tip_change(void)
 {
-	require(false, "unexpected sv2_jd_on_tip_change");
+	tip_changes++;
 }
 
 bool sv2_jd_rebuild_solved_block(const uint8_t __maybe_unused *token, uint8_t __maybe_unused token_len,

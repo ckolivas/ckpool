@@ -712,13 +712,13 @@ static void expire_old_tokens_locked(time_t now)
 
 static struct sv2_jd_token *find_token_locked(const uint8_t *tok, uint8_t len)
 {
-	struct sv2_jd_token *t, *tmp;
+	struct sv2_jd_token *t;
 
-	HASH_ITER(hh, jd_tokens, t, tmp) {
-		if (t->token_len == len && !memcmp(t->token, tok, len))
-			return t;
-	}
-	return NULL;
+	/* Every token we issue is SV2_JD_TOKEN_BYTES and hashed on them */
+	if (len != SV2_JD_TOKEN_BYTES)
+		return NULL;
+	HASH_FIND(hh, jd_tokens, tok, SV2_JD_TOKEN_BYTES, t);
+	return t;
 }
 
 /* Caller holds jd_lock. */
