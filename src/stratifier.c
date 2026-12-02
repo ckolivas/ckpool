@@ -393,6 +393,7 @@ typedef struct session session_t;
 
 struct session {
 	UT_hash_handle hh;
+	session_t *prev, *next;	/* sdata->session_list, oldest first */
 	int session_id;
 	uint64_t enonce1_64;
 	int64_t client_id;
@@ -503,6 +504,9 @@ struct stratifier_data {
 	int64_t disconnected_generated;
 	int64_t userwbs_generated;
 	session_t *disconnected_sessions;
+	/* The same sessions in the order they were added, so aging them only
+	 * has to look at the oldest */
+	session_t *session_list;
 
 	user_instance_t *user_instances;
 
@@ -2743,19 +2747,24 @@ static void __dec_worker(sdata_t *sdata, user_instance_t *user, worker_instance_
 	worker->instance_count--;
 }
 
+/* Caller holds instance_lock */
+static void __del_session(sdata_t *sdata, session_t *session)
+{
+	HASH_DEL(sdata->disconnected_sessions, session);
+	DL_DELETE(sdata->session_list, session);
+	dealloc(session);
+	sdata->stats.disconnected--;
+}
+
 static void __disconnect_session(sdata_t *sdata, const stratum_instance_t *client)
 {
 	time_t now_t = time(NULL);
-	session_t *session, *tmp;
+	session_t *session;
 
-	/* Opportunity to age old sessions */
-	HASH_ITER(hh, sdata->disconnected_sessions, session, tmp) {
-		if (now_t - session->added > 600) {
-			HASH_DEL(sdata->disconnected_sessions, session);
-			dealloc(session);
-			sdata->stats.disconnected--;
-		}
-	}
+	/* Opportunity to age old sessions, without looking at every one under
+	 * this lock for each disconnect */
+	while ((session = sdata->session_list) && now_t - session->added > 600)
+		__del_session(sdata, session);
 
 	if (!client->enonce1_64 || !client->user_instance || !client->authorised)
 		return;
@@ -2770,6 +2779,7 @@ static void __disconnect_session(sdata_t *sdata, const stratum_instance_t *clien
 	session->added = now_t;
 	strcpy(session->address, client->address);
 	HASH_ADD_INT(sdata->disconnected_sessions, session_id, session);
+	DL_APPEND(sdata->session_list, session);
 	sdata->stats.disconnected++;
 	sdata->disconnected_generated++;
 }
@@ -4114,11 +4124,9 @@ static uint64_t disconnected_sessionid_exists(sdata_t *sdata, const int session_
 	HASH_FIND_INT(sdata->disconnected_sessions, &session_id, session);
 	if (!session)
 		goto out_unlock;
-	HASH_DEL(sdata->disconnected_sessions, session);
-	sdata->stats.disconnected--;
 	ret = session->enonce1_64;
 	old_id = session->client_id;
-	dealloc(session);
+	__del_session(sdata, session);
 out_unlock:
 	ck_wunlock(&sdata->instance_lock);
 
@@ -5762,10 +5770,8 @@ static int userid_from_sessionid(sdata_t *sdata, const int session_id)
 	HASH_FIND_INT(sdata->disconnected_sessions, &session_id, session);
 	if (!session)
 		goto out_unlock;
-	HASH_DEL(sdata->disconnected_sessions, session);
-	sdata->stats.disconnected--;
 	ret = session->userid;
-	dealloc(session);
+	__del_session(sdata, session);
 out_unlock:
 	ck_wunlock(&sdata->instance_lock);
 
@@ -5788,9 +5794,7 @@ static int userid_from_sessionip(sdata_t *sdata, const char *address)
 	}
 	if (ret == -1)
 		goto out_unlock;
-	HASH_DEL(sdata->disconnected_sessions, session);
-	sdata->stats.disconnected--;
-	dealloc(session);
+	__del_session(sdata, session);
 out_unlock:
 	ck_wunlock(&sdata->instance_lock);
 
@@ -8702,7 +8706,16 @@ static void parse_method(sdata_t *sdata, stratum_instance_t *client,
 	}
 
 	if (cmdmatch(method, "mining.term")) {
-		LOGDEBUG("Mining terminate requested from %s %s", client->identity, client->address);
+		/* Only a passthrough sends this, for one of its subclients. A
+		 * direct client could otherwise end its session and start
+		 * another on the same connection as fast as it liked. */
+		if (!subclient(client_id)) {
+			LOGNOTICE("Dropping client %s %s sending mining.term",
+				  client->identity, client->address);
+			connector_drop_client(client_id);
+		} else
+			LOGDEBUG("Mining terminate requested from %s %s", client->identity,
+				 client->address);
 		drop_client(sdata, client_id);
 		return;
 	}
