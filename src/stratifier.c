@@ -10201,6 +10201,13 @@ static void *statsupdate(void __maybe_unused *arg)
 					if (per_tdiff > 60) {
 						decay_client(client, 0, &now);
 						idle_workers++;
+#ifdef HAVE_SV2
+						/* Close just this channel, as others on
+						 * its connection may still be working */
+						if (ckpool.dropidle && per_tdiff > ckpool.dropidle)
+							sv2_strat_close_idle(client->id);
+						else
+#endif
 						if (per_tdiff > 600)
 							client->idle = true;
 					}

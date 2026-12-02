@@ -320,7 +320,9 @@ alter any BIP323 bit (`"1fffffe0"`) unless this is set to `"0"`, which disables
 SV2 version rolling entirely.
 
 `"dropidle"` : Drop clients which have been idle for this duration in seconds,
-use 0 to disable. Default 0.
+use 0 to disable. Default 0. For Stratum V2, only the idle channel is closed,
+with a CloseChannel message, since other channels on the same connection may
+still be working.
 
 Separately from this, a client connection is closed if work sent to it goes
 unacknowledged for 2 minutes, as happens when a miner disappears without

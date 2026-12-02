@@ -45,6 +45,7 @@ double sv2_strat_set_instance_diff(int64_t instance_id, double diff);
 /* Clear instance binding when stratifier drops a virtual SV2 session so we
  * stop pushing jobs / validating shares for a dead instance. */
 void sv2_strat_clear_instance(int64_t instance_id);
+void sv2_strat_close_idle(int64_t instance_id);
 
 /* Connected SV2 mining clients / channels / JD clients as a JSON object
  * line for pool.status. NULL when SV2 is not configured. Caller frees. */

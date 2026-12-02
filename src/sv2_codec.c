@@ -543,6 +543,19 @@ bool sv2_encode_update_channel_error(uint8_t *buf, size_t bufsz, size_t *outlen,
 	return finish_encode(buf, p, bufsz, outlen);
 }
 
+bool sv2_encode_close_channel(uint8_t *buf, size_t bufsz, size_t *outlen,
+			      const struct sv2_close_channel *m)
+{
+	uint8_t *p = buf;
+	size_t need = 4 + 1 + strlen(m->reason_code);
+
+	if (bufsz < need)
+		return false;
+	sv2_write_u32(&p, m->channel_id);
+	sv2_write_str0_255(&p, m->reason_code);
+	return finish_encode(buf, p, bufsz, outlen);
+}
+
 bool sv2_encode_new_extended_mining_job(uint8_t *buf, size_t bufsz, size_t *outlen,
 					const struct sv2_new_extended_mining_job *m)
 {

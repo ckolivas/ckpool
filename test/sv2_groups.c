@@ -54,6 +54,8 @@ void logmsg(int __maybe_unused loglevel, const char __maybe_unused *fmt, ...)
 }
 
 static uint32_t ack_last_seq, ack_count;
+static struct sv2_close_channel closed;
+static unsigned int close_count;
 
 void connector_sv2_send_plain(int64_t client_id, uint8_t *plain, size_t plainlen)
 {
@@ -81,6 +83,13 @@ void connector_sv2_send_plain(int64_t client_id, uint8_t *plain, size_t plainlen
 		return;
 	}
 	if (frame.msg_type == SV2_MSG_SET_TARGET) {
+		free(plain);
+		return;
+	}
+	if (frame.msg_type == SV2_MSG_CLOSE_CHANNEL) {
+		require(frame.extension_type & SV2_CHANNEL_MSG_BIT, "CloseChannel is a channel message");
+		require(sv2_decode_close_channel(p, end - p, &closed), "decode CloseChannel");
+		close_count++;
 		free(plain);
 		return;
 	}
@@ -748,6 +757,34 @@ static void check_deferred_opens(void)
 	identity_resolved = true;
 }
 
+/* dropidle closes only the idle session's channel, telling the client */
+static void check_close_idle(void)
+{
+	struct sv2_channel *idle, *busy;
+	int64_t instance;
+
+	setup_client(1, "192.0.2.1");
+	require(open_channel(1, false, 0) == OPENED && open_channel(1, true, 0) == OPENED,
+		"open two channels");
+	idle = channel_find_ref(1, SV2_FIRST_CHANNEL_ID);
+	busy = channel_find_ref(1, SV2_FIRST_CHANNEL_ID + 1);
+	instance = idle->instance_id;
+	channel_put(idle);
+	close_count = 0;
+	expected_client = 1;
+	sv2_strat_close_idle(instance);
+	require(close_count == 1 && closed.channel_id == SV2_FIRST_CHANNEL_ID &&
+		!strcmp(closed.reason_code, "idle"), "CloseChannel sent for the idle channel");
+	require(!channel_find_ref(1, SV2_FIRST_CHANNEL_ID) && HASH_COUNT(sv2_channels) == 1 &&
+		busy->instance_id, "only the idle channel closed");
+	check_indexes();
+	sv2_strat_close_idle(instance);
+	require(close_count == 1, "closing it again does nothing");
+	channel_put(busy);
+	sv2_strat_drop_all();
+	require_nothing_used();
+}
+
 static void check_channel_indexes(void)
 {
 	struct sv2_channel *ch[3][4], *held;
@@ -1205,6 +1242,7 @@ int main(void)
 	check_source_limits();
 	check_deferred_opens();
 	check_channel_indexes();
+	check_close_idle();
 	check_open_disconnect(false);
 	check_open_disconnect(true);
 	check_protocol_validation();

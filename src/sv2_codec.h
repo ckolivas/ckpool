@@ -81,6 +81,8 @@ bool sv2_encode_submit_shares_error(uint8_t *buf, size_t bufsz, size_t *outlen,
 				    const struct sv2_submit_shares_error *m);
 bool sv2_encode_update_channel_error(uint8_t *buf, size_t bufsz, size_t *outlen,
 				     const struct sv2_update_channel_error *m);
+bool sv2_encode_close_channel(uint8_t *buf, size_t bufsz, size_t *outlen,
+			      const struct sv2_close_channel *m);
 bool sv2_encode_new_extended_mining_job(uint8_t *buf, size_t bufsz, size_t *outlen,
 					const struct sv2_new_extended_mining_job *m);
 

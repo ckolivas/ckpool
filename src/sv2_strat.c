@@ -2439,6 +2439,37 @@ static void close_channels(int64_t client_id, uint32_t channel_id)
 	dealloc(iids);
 }
 
+/* Tell the client the channel of this session is closing, as it has gone
+ * without shares for longer than dropidle allows, and close it (spec 5.3.9) */
+void sv2_strat_close_idle(int64_t instance_id)
+{
+	struct sv2_close_channel cc;
+	struct sv2_channel *ch;
+	int64_t client_id = 0;
+	uint8_t pbuf[64];
+	size_t plen = 0;
+
+	if (instance_id < 1)
+		return;
+	ensure_lock();
+	mutex_lock(&sv2_lock);
+	HASH_FIND(inst_hh, sv2_instances, &instance_id, sizeof(instance_id), ch);
+	if (ch) {
+		client_id = ch->client_id;
+		memset(&cc, 0, sizeof(cc));
+		cc.channel_id = ch->channel_id;
+	}
+	mutex_unlock(&sv2_lock);
+	if (!client_id)
+		return;
+	LOGNOTICE("SV2 closing idle channel %u client %"PRId64" instance %"PRId64,
+		  cc.channel_id, client_id, instance_id);
+	snprintf(cc.reason_code, sizeof(cc.reason_code), "idle");
+	if (sv2_encode_close_channel(pbuf, sizeof(pbuf), &plen, &cc))
+		queue_frame(client_id, SV2_MSG_CLOSE_CHANNEL, true, pbuf, plen);
+	close_channels(client_id, cc.channel_id);
+}
+
 static uint8_t *handle_open(struct sv2_client *c, uint8_t msg_type,
 			    const uint8_t *payload, uint32_t len, size_t *replylen)
 {
