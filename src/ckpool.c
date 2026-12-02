@@ -803,11 +803,8 @@ static yyjson_doc *_yyjson_rpc_call(connsock_t *cs, const char *rpc_req, const b
 
 	/* Serialise all calls in case we use cs from multiple threads */
 	cksem_wait(&cs->sem);
-	cs->fd = connect_socket(cs->url, cs->port);
-	if (unlikely(cs->fd < 0)) {
-		ASPRINTF(&warning, "Unable to connect socket to %s:%s in %s", cs->url, cs->port, __func__);
-		goto out;
-	}
+	cs->fd = -1;
+	/* Before connecting, which would go to a default host without them */
 	if (unlikely(!cs->url)) {
 		ASPRINTF(&warning, "No URL in %s", __func__);
 		goto out;
@@ -818,6 +815,11 @@ static yyjson_doc *_yyjson_rpc_call(connsock_t *cs, const char *rpc_req, const b
 	}
 	if (unlikely(!cs->auth)) {
 		ASPRINTF(&warning, "No auth in %s", __func__);
+		goto out;
+	}
+	cs->fd = connect_socket(cs->url, cs->port);
+	if (unlikely(cs->fd < 0)) {
+		ASPRINTF(&warning, "Unable to connect socket to %s:%s in %s", cs->url, cs->port, __func__);
 		goto out;
 	}
 	if (unlikely(!rpc_req)) {

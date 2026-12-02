@@ -275,17 +275,19 @@ static bool server_alive(server_instance_t *si, bool pinging)
 		LOGWARNING("Failed to extract address from %s", si->url);
 		return ret;
 	}
-	userpass = strdup(si->auth);
-	realloc_strcat(&userpass, ":");
-	realloc_strcat(&userpass, si->pass);
-	dealloc(cs->auth);
-	cs->auth = http_base64(userpass);
+	/* Made once, as it never changes, and other threads' RPCs can be
+	 * using it while this one tests the server */
 	if (!cs->auth) {
-		LOGWARNING("Failed to create base64 auth from %s", userpass);
+		userpass = strdup(si->auth);
+		realloc_strcat(&userpass, ":");
+		realloc_strcat(&userpass, si->pass);
+		cs->auth = http_base64(userpass);
 		dealloc(userpass);
-		return ret;
+		if (!cs->auth) {
+			LOGWARNING("Failed to create base64 auth for %s", si->url);
+			return ret;
+		}
 	}
-	dealloc(userpass);
 
 	fd = connect_socket(cs->url, cs->port);
 	if (fd < 0) {

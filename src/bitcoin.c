@@ -111,19 +111,33 @@ out:
 	return ret;
 }
 
+/* An RPC request for method with one string parameter, escaped as one whole
+ * JSON string, as parameters can come from elsewhere */
+static char *rpc_req_string(const char *method, const char *param)
+{
+	yyjson_mut_doc *reqdoc;
+	char *rpc_req;
+
+	reqdoc = yyjson_mut_pack("{ss,s[s]}", "method", method, "params", param);
+	if (unlikely(!reqdoc))
+		return NULL;
+	rpc_req = yyjson_mut_write(reqdoc, YYJSON_WRITE_NEWLINE_AT_END, NULL);
+	yyjson_mut_doc_free(reqdoc);
+	return rpc_req;
+}
+
 yyjson_doc *validate_txn(connsock_t *cs, const char *txn)
 {
 	yyjson_doc *doc = NULL;
 	char *rpc_req;
-	int len;
 
 	if (unlikely(!txn || !strlen(txn))) {
 		LOGWARNING("Null transaction passed to validate_txn");
 		goto out;
 	}
-	len = strlen(txn) + 64;
-	rpc_req = ckalloc(len);
-	sprintf(rpc_req, "{\"method\": \"decoderawtransaction\", \"params\": [\"%s\"]}", txn);
+	rpc_req = rpc_req_string("decoderawtransaction", txn);
+	if (unlikely(!rpc_req))
+		goto out;
 	doc = yyjson_rpc_call(cs, rpc_req);
 	dealloc(rpc_req);
 	if (!doc)
@@ -414,11 +428,11 @@ int submit_block(connsock_t *cs, const char *params)
 	const char *res_ret;
 	yyjson_doc *doc;
 	char *rpc_req;
-	int len, ret = -1;
+	int ret = -1;
 
-	len = strlen(params) + 64;
-	rpc_req = ckalloc(len);
-	sprintf(rpc_req, "{\"method\": \"submitblock\", \"params\": [\"%s\"]}\n", params);
+	rpc_req = rpc_req_string("submitblock", params);
+	if (unlikely(!rpc_req))
+		return ret;
 	doc = yyjson_rpc_call(cs, rpc_req);
 	dealloc(rpc_req);
 	if (!doc) {
@@ -459,16 +473,15 @@ out:
 void precious_block(connsock_t *cs, const char *params)
 {
 	char *rpc_req;
-	int len;
 
 	if (unlikely(!cs->alive)) {
 		LOGDEBUG("Failed to submit_txn due to connsock dead");
 		return;
 	}
 
-	len = strlen(params) + 64;
-	rpc_req = ckalloc(len);
-	sprintf(rpc_req, "{\"method\": \"preciousblock\", \"params\": [\"%s\"]}\n", params);
+	rpc_req = rpc_req_string("preciousblock", params);
+	if (unlikely(!rpc_req))
+		return;
 	yyjson_rpc_msg(cs, rpc_req);
 	dealloc(rpc_req);
 }
@@ -476,16 +489,15 @@ void precious_block(connsock_t *cs, const char *params)
 void submit_txn(connsock_t *cs, const char *params)
 {
 	char *rpc_req;
-	int len;
 
 	if (unlikely(!cs->alive)) {
 		LOGDEBUG("Failed to submit_txn due to connsock dead");
 		return;
 	}
 
-	len = strlen(params) + 64;
-	rpc_req = ckalloc(len);
-	sprintf(rpc_req, "{\"method\": \"sendrawtransaction\", \"params\": [\"%s\"]}\n", params);
+	rpc_req = rpc_req_string("sendrawtransaction", params);
+	if (unlikely(!rpc_req))
+		return;
 	yyjson_rpc_msg(cs, rpc_req);
 	dealloc(rpc_req);
 }
@@ -501,7 +513,9 @@ char *get_txn(connsock_t *cs, const char *hash)
 		goto out;
 	}
 
-	ASPRINTF(&rpc_req, "{\"method\": \"getrawtransaction\", \"params\": [\"%s\"]}\n", hash);
+	rpc_req = rpc_req_string("getrawtransaction", hash);
+	if (unlikely(!rpc_req))
+		goto out;
 	doc = yyjson_rpc_response(cs, rpc_req);
 	dealloc(rpc_req);
 	if (!doc) {
