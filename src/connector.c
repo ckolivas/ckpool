@@ -2567,7 +2567,7 @@ retry:
 		client_instance_t *client;
 
 		ret = sscanf(buf, "dropclient=%"PRId64, &client_id);
-		if (ret < 0) {
+		if (ret != 1) {
 			LOGDEBUG("Connector failed to parse dropclient command: %s", buf);
 			goto retry;
 		}
@@ -2587,7 +2587,7 @@ retry:
 			LOGINFO("Connector dropped client id: %"PRId64, client_id);
 	} else if (cmdmatch(buf, "testclient")) {
 		ret = sscanf(buf, "testclient=%"PRId64, &client_id);
-		if (unlikely(ret < 0)) {
+		if (unlikely(ret != 1)) {
 			LOGDEBUG("Connector failed to parse testclient command: %s", buf);
 			goto retry;
 		}
@@ -2619,7 +2619,7 @@ retry:
 		client_instance_t *client;
 
 		ret = sscanf(buf, "passthrough=%"PRId64, &client_id);
-		if (ret < 0) {
+		if (ret != 1) {
 			LOGDEBUG("Connector failed to parse passthrough command: %s", buf);
 			goto retry;
 		}
@@ -2633,8 +2633,8 @@ retry:
 	} else if (cmdmatch(buf, "getxfd")) {
 		int fdno = -1;
 
-		sscanf(buf, "getxfd%d", &fdno);
-		if (fdno > -1 && fdno < ckpool.serverurls)
+		if (umsg->sockd >= 0 && sscanf(buf, "getxfd%d", &fdno) == 1 &&
+		    fdno > -1 && fdno < ckpool.serverurls)
 			send_fd(cdata->serverfd[fdno], umsg->sockd);
 	} else if (cmdmatch(buf, "remote")) {
 		int64_t client = -1;

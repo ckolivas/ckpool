@@ -4734,8 +4734,24 @@ static void *passthrough_recv(void *arg)
 		 * process. Possibly parse parameters sent by upstream pool
 		 * here */
 		if (likely(ret > 0)) {
+			int64_t drop_id;
+			char extra;
+
 			LOGDEBUG("Passthrough recv received upstream msg: %s", cs->buf);
-			send_proc(ckpool.connector, cs->buf);
+			/* The upstream only sends messages for clients and asks
+			 * for clients to be dropped. Anything else would reach
+			 * the connector's own commands, such as reject. */
+			if (cs->buf[0] == '{')
+				send_proc(ckpool.connector, cs->buf);
+			else if (sscanf(cs->buf, "dropclient=%"SCNd64"%c", &drop_id, &extra) == 1 &&
+				 drop_id > 0) {
+				char cmd[64];
+
+				snprintf(cmd, sizeof(cmd), "dropclient=%"PRId64, drop_id);
+				send_proc(ckpool.connector, cmd);
+			} else
+				LOGWARNING("Passthrough %d:%s ignoring unexpected upstream message",
+					   proxi->id, proxi->url);
 		} else if (ret < 0) {
 			/* Read failure */
 			LOGWARNING("Passthrough %d:%s failed to read_socket_line in passthrough_recv, attempting reconnect",
