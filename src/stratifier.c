@@ -1230,8 +1230,10 @@ static void add_base(sdata_t *sdata, workbase_t *wb, bool *new_block)
 			continue;
 		if (tmp->readcount)
 			continue;
-		/*  Age old workbases older than 10 minutes old */
-		if (tmp->gentime.tv_sec < wb->gentime.tv_sec - 600) {
+		/* Age old workbases older than 10 minutes old, and the oldest
+		 * of any more than an upstream flooding work could make */
+		if (tmp->gentime.tv_sec < wb->gentime.tv_sec - 600 ||
+		    HASH_COUNT(sdata->workbases) > MAX_WORKBASES) {
 			HASH_DEL(sdata->workbases, tmp);
 			ck_wunlock(&sdata->workbase_lock);
 
@@ -7010,7 +7012,8 @@ test_blocksolve(const stratum_instance_t *client, const workbase_t *wb, const uc
 	 * callers range check ntime as well but only after this is reached, and
 	 * only to report the share level error, so gate it here where every
 	 * submission path converges. */
-	if (unlikely(ntime32 < wb->ntime32 || ntime32 > wb->ntime32 + 7000)) {
+	/* Not before it nor more than 7000s after, measured so as not to wrap */
+	if (unlikely((uint32_t)(ntime32 - wb->ntime32) > 7000)) {
 		LOGWARNING("Not submitting block solve with out of range ntime %u vs workbase %u !",
 			   ntime32, wb->ntime32);
 		return;
@@ -8273,7 +8276,7 @@ static bool parse_submit(stratum_instance_t *client, yyjson_mut_val *params_val,
 	}
 no_stale:
 	/* Ntime cannot be less, but allow forward ntime rolling up to max */
-	if (ntime32 < wb->ntime32 || ntime32 > wb->ntime32 + 7000) {
+	if ((uint32_t)(ntime32 - wb->ntime32) > 7000) {
 		err = SE_NTIME_INVALID;
 		goto out_put;
 	}

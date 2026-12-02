@@ -358,6 +358,11 @@ struct ckpool_instance {
 #endif
 };
 
+/* Most work kept at once, by the stratifier and by the generator for an
+ * upstream, far more than a pool or upstream makes in the 10 minutes it's
+ * kept for */
+#define MAX_WORKBASES	1024
+
 /* The JD server url of proxy id, if it has one. Only proxies from the config
  * can, and proxies added later have ids beyond those. */
 static inline const char *proxy_jds(const int id)

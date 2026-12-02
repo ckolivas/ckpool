@@ -777,6 +777,11 @@ retry:
 		goto out;
 	}
 	string = yyjson_get_str(tmp);
+	/* Whole bytes of hex, or it can't be converted */
+	if (strlen(string) && (strlen(string) % 2 || !validhex(string))) {
+		LOGWARNING("Invalid enonce1 %s in parse_subscribe", string);
+		goto out;
+	}
 	old = proxi->enonce1;
 	proxi->enonce1 = strdup(string);
 	free(old);
@@ -1196,6 +1201,26 @@ out:
 	return ret;
 }
 
+static void clear_notify(notify_instance_t *ni);
+
+/* Give ni its id and add it. They're aged after 10 minutes, but an upstream
+ * sending notify after notify could make any number meanwhile, so drop the
+ * oldest beyond as many as any upstream sends. Only ever found under
+ * notify_lock. */
+static void add_notify(gdata_t *gdata, notify_instance_t *ni)
+{
+	mutex_lock(&gdata->notify_lock);
+	ni->id64 = gdata->proxy_notify_id++;
+	HASH_ADD_I64(gdata->notify_instances, id64, ni);
+	while (HASH_COUNT(gdata->notify_instances) > MAX_WORKBASES) {
+		notify_instance_t *oldest = gdata->notify_instances;
+
+		HASH_DEL(gdata->notify_instances, oldest);
+		clear_notify(oldest);
+	}
+	mutex_unlock(&gdata->notify_lock);
+}
+
 static bool parse_notify(proxy_instance_t *proxi, yyjson_val *val)
 {
 	const char *prev_hash, *bbversion, *nbit, *ntime, *string;
@@ -1252,11 +1277,19 @@ static bool parse_notify(proxy_instance_t *proxi, yyjson_val *val)
 			   proxi->id, proxi->subid);
 		goto out_free;
 	}
+	/* Or they'd be converted into partly unset binary */
+	if (unlikely(!validhex(prev_hash) || !validhex(bbversion) || !validhex(nbit) ||
+		     !validhex(ntime) || !validhex(coinbase1) ||
+		     (strlen(coinbase2) && !validhex(coinbase2)))) {
+		LOGWARNING("Proxy %d:%d received notify with invalid hex",
+			   proxi->id, proxi->subid);
+		goto out_free;
+	}
 	for (i = 0; i < merkles; i++) {
 		const char *merkle = yyjson_get_str(yyjson_arr_get(arr, i));
 
 		/* Each merkle hash is a fixed 64 hex char (32 byte) value */
-		if (unlikely(!merkle || strlen(merkle) != 64)) {
+		if (unlikely(!merkle || strlen(merkle) != 64 || !validhex(merkle))) {
 			LOGWARNING("Proxy %d:%d received notify with invalid merkle hash",
 				   proxi->id, proxi->subid);
 			goto out_free;
@@ -1295,10 +1328,7 @@ static bool parse_notify(proxy_instance_t *proxi, yyjson_val *val)
 	ni->notify_time = time(NULL);
 
 	/* Add the notify instance to the parent proxy list, not the subproxy */
-	mutex_lock(&gdata->notify_lock);
-	ni->id64 = gdata->proxy_notify_id++;
-	HASH_ADD_I64(gdata->notify_instances, id64, ni);
-	mutex_unlock(&gdata->notify_lock);
+	add_notify(gdata, ni);
 
 	send_notify(proxi, ni);
 	goto out;
@@ -3819,10 +3849,7 @@ static void sv2_proxy_send_job(proxy_instance_t *proxi, struct sv2_proxy_job *jo
 		ni->sv2_pad_len = sp->pad_len;
 	}
 
-	mutex_lock(&gdata->notify_lock);
-	ni->id64 = gdata->proxy_notify_id++;
-	HASH_ADD_I64(gdata->notify_instances, id64, ni);
-	mutex_unlock(&gdata->notify_lock);
+	add_notify(gdata, ni);
 
 	job->notify_id = ni->id64;
 	/* One flush per tip, tracked here so every path that emits work shares the
