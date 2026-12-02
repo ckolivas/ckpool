@@ -2498,6 +2498,14 @@ static uint16_t payout_output(uint8_t *out, size_t outsz, const uint8_t *script,
  * constraint funding the pool, which in solo with no btcaddress configured is
  * the donation address (see server_alive()). Solo passes an unconstrained token
  * by design. why, when non-NULL, takes the reason no constraint was built.
+ *
+ * A solo pool's donation is not taken from JD work. The JDC builds its own
+ * coinbase and decides every amount in it: spec 6.4.3 only lets the JDS add
+ * zero valued outputs and require sats in the first, so a percentage of a
+ * reward whose fees vary by template can't be asked for here. Nor can it be
+ * required when validating the declare, as nothing tells a JDC to fund a
+ * donation output, so every standard JDC would be refused. Blocks found on JD
+ * work pay the solo user in full, until the spec has a way to do otherwise.
  */
 static uint16_t build_allocate_outputs(uint8_t *out, size_t outsz,
 				       const char *user_identifier,
