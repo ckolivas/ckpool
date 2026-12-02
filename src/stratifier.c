@@ -350,8 +350,9 @@ typedef struct share share_t;
 struct proxy_base {
 	UT_hash_handle hh;
 	UT_hash_handle sh; /* For subproxy hashlist */
-	proxy_t *next; /* For retired subproxies */
+	proxy_t *next; /* For the graveyard */
 	proxy_t *prev;
+	time_t buried;	/* When it went in the graveyard */
 	int id;
 	int subid;
 
@@ -525,6 +526,9 @@ struct stratifier_data {
 	int proxy_count; /* Total proxies generated (not necessarily still alive) */
 	proxy_t *proxy; /* Current proxy in use */
 	proxy_t *proxies; /* Hashlist of all proxies */
+	/* Reaped proxies, no longer found but freed only once no thread that
+	 * found them before can still be using them */
+	proxy_t *graveyard;
 	mutex_t proxy_lock; /* Protects all proxy data */
 	proxy_t *subproxy; /* Which subproxy this sdata belongs to in proxy mode */
 };
@@ -3801,12 +3805,42 @@ static bool free_proxy(proxy_t *proxy)
 	return true;
 }
 
+/* Seconds a reaped proxy is kept before being freed, far longer than anything
+ * that found it before it was reaped holds it */
+#define PROXY_BURY_SECS	60
+
+/* Caller holds proxy_lock, and has unhashed proxy so it can't be found again.
+ * Lookups hand out proxies without a reference, so it isn't freed yet. */
+static void bury_proxy(sdata_t *sdata, proxy_t *proxy, const time_t now)
+{
+	proxy->buried = now;
+	DL_APPEND(sdata->graveyard, proxy);
+}
+
+/* Caller holds proxy_lock. Free proxies buried long enough ago, unless a
+ * client was bound to one as it was reaped or its workbases are in use. */
+static void free_buried_proxies(sdata_t *sdata, const time_t now)
+{
+	proxy_t *proxy, *tmp;
+
+	DL_FOREACH_SAFE(sdata->graveyard, proxy, tmp) {
+		if (now - proxy->buried < PROXY_BURY_SECS || proxy->bound_clients)
+			continue;
+		DL_DELETE(sdata->graveyard, proxy);
+		if (!free_proxy(proxy)) {
+			proxy->buried = now;
+			DL_APPEND(sdata->graveyard, proxy);
+		}
+	}
+}
+
 /* Remove subproxies that are flagged dead. Then see if there
  * are any retired proxies that no longer have any other subproxies and reap
  * those. */
 static void reap_proxies(sdata_t *sdata)
 {
 	proxy_t *proxy, *proxytmp, *subproxy, *subtmp;
+	time_t now = time(NULL);
 	int dead = 0;
 
 	if (!ckpool.proxy)
@@ -3836,15 +3870,10 @@ static void reap_proxies(sdata_t *sdata)
 					   subproxy->id, subproxy->subid);
 				continue;
 			}
-			/* Unlink first so concurrent lookups miss it; re-add if
-			 * free_proxy defers because workbases are still held. */
+			/* Unlink so lookups miss it from now on */
 			HASH_DELETE(sh, proxy->subproxies, subproxy);
 			proxy->subproxy_count--;
-			if (!free_proxy(subproxy)) {
-				HASH_ADD(sh, proxy->subproxies, subid, sizeof(int), subproxy);
-				proxy->subproxy_count++;
-				continue;
-			}
+			bury_proxy(sdata, subproxy, now);
 			dead++;
 		}
 		/* Should we reap the parent proxy too?*/
@@ -3854,14 +3883,9 @@ static void reap_proxies(sdata_t *sdata)
 			sdata->proxy = NULL;
 		HASH_DELETE(sh, proxy->subproxies, proxy);
 		HASH_DELETE(hh, sdata->proxies, proxy);
-		if (!free_proxy(proxy)) {
-			/* Parent cannot die while workbases busy — put back. */
-			HASH_ADD_INT(sdata->proxies, id, proxy);
-			HASH_ADD(sh, proxy->subproxies, subid, sizeof(int), proxy);
-			if (!sdata->proxy && proxy->global && !proxy->dead)
-				sdata->proxy = proxy;
-		}
+		bury_proxy(sdata, proxy, now);
 	}
+	free_buried_proxies(sdata, now);
 	mutex_unlock(&sdata->proxy_lock);
 
 	if (dead)
