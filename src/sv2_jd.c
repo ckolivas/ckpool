@@ -1643,7 +1643,7 @@ static void remove_pending_declare_locked(int64_t client_id, uint32_t request_id
 static uint8_t *try_coalesce_declare(struct sv2_jd_pending *pend, size_t *replylen)
 {
 	uint8_t thash[32], prev[32], prev2[32];
-	uint8_t enonce_used = SV2_JD_DEFAULT_ENONCE_LEN;
+	uint8_t enonce_used = SV2_JD_DEFAULT_ENONCE_LEN, checked;
 	struct sv2_jd_commit cm;
 	time_t now = time(NULL);
 	bool hit = false;
@@ -1665,10 +1665,12 @@ static uint8_t *try_coalesce_declare(struct sv2_jd_pending *pend, size_t *replyl
 	mutex_unlock(&jd_lock);
 	/* The cached length was checked against whoever declared it first,
 	 * so check it funds this declare's own payout */
-	if (!pending_funds_payout(pend, enonce_used, NULL))
+	checked = enonce_used;
+	if (!pending_funds_payout(pend, checked, NULL))
 		return NULL;
 	mutex_lock(&jd_lock);
-	if (!coalesce_lookup_locked(thash, &enonce_used, now)) {
+	/* Only still a hit with the length just checked */
+	if (!coalesce_lookup_locked(thash, &enonce_used, now) || enonce_used != checked) {
 		mutex_unlock(&jd_lock);
 		return NULL;
 	}
