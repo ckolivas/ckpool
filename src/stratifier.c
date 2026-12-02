@@ -4315,9 +4315,12 @@ static void stratum_broadcast(sdata_t *sdata, yyjson_mut_doc *doc, const int msg
 
 		client_msg = ckalloc(sizeof(ckmsg_t));
 		msg = ckzalloc(sizeof(smsg_t));
-		if (subclient(client->id))
-			yyjson_mut_obj_add_str(doc, root, "node.method", stratum_msgs[msg_type]);
 		msg->doc = yyjson_mut_doc_mut_copy(doc, &ckyyalc);
+		/* Only on this copy: added to doc, every later copy would carry
+		 * one more for each subclient before it */
+		if (subclient(client->id))
+			yyjson_mut_obj_add_str(msg->doc, yyjson_mut_doc_get_root(msg->doc),
+					       "node.method", stratum_msgs[msg_type]);
 		msg->client_id = client->id;
 		client_msg->data = msg;
 		DL_APPEND(bulk_send, client_msg);
