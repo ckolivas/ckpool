@@ -6694,7 +6694,10 @@ static bool parse_authorise(stratum_instance_t *client, yyjson_mut_val *params_v
 	user = generate_user(client, buf, &user_error);
 	if (unlikely(!user)) {
 		*err_doc = yyjson_string(user_error);
-		client->dropped = true;
+		/* Not dropped now, which would forget it before the connector
+		 * closed it, or before it had this reply, but on its next
+		 * message, or unauthorised a minute after it connected */
+		client->reject = 3;
 		goto out;
 	}
 	client->user_id = user->id;
@@ -6707,7 +6710,7 @@ static bool parse_authorise(stratum_instance_t *client, yyjson_mut_val *params_v
 		LOGNOTICE("Client %s %s authorising as user %d on user %d's proxy, dropping",
 			  client->identity, client->address, user->id, client->proxy->userid);
 		*err_doc = yyjson_string("Proxy user mismatch");
-		client->dropped = true;
+		client->reject = 3;
 		goto out;
 	}
 	ts_realtime(&now);
@@ -6731,7 +6734,7 @@ static bool parse_authorise(stratum_instance_t *client, yyjson_mut_val *params_v
 				LOGINFO("Client %s %s worker %s rate limited due to failed auth attempts",
 					client->identity, client->address, buf);
 			}
-			client->dropped = true;
+			client->reject = 3;
 			goto out;
 		}
 	}
@@ -10317,13 +10320,8 @@ static void sauth_process(json_params_t *jp)
 		err_val = yyjson_mut_doc_get_root(err_doc);
 	send_yyauth_response(sdata, client_id, ret, jp->yyid_val, err_val);
 	yyjson_mut_doc_free(err_doc);
-	if (!ret) {
-		/* Dropping it here forgets it once its ref goes, so it'd never
-		 * be found to have the connector close it */
-		if (client->dropped && !client->sv2)
-			connector_drop_client(client_id);
+	if (!ret)
 		goto out;
-	}
 
 	if (client->remote) {
 		/* We don't need to keep a record of clients on remote trusted
