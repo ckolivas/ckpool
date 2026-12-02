@@ -2027,20 +2027,18 @@ static void send_client(cdata_t *cdata, const int64_t id, char *buf)
 	/* Grab a reference to this client until the sender_send has
 	 * completed processing. Is this a passthrough subclient ? */
 	if ((pass_id = subclient(id))) {
-		int64_t client_id = id & 0xffffffffll;
-
 		/* Make sure the passthrough exists for passthrough subclients */
 		client = ref_client_by_id(cdata, pass_id);
 		if (unlikely(!client)) {
 			LOGINFO("Connector failed to find passthrough id %"PRId64" of client id %"PRId64" to send to",
-				pass_id, client_id);
-			/* Now see if the subclient exists */
-			client = ref_client_by_id(cdata, client_id);
-			if (client) {
-				invalidate_client(cdata, client);
-				dec_instance_ref(cdata, client);
-			} else
-				stratifier_drop_id(id);
+				pass_id, (int64_t)(id & 0xffffffffll));
+			/* The subclient went with it. Its low bits are the id
+			 * its passthrough gave it, which can belong to any
+			 * unrelated client here, so only drop the subclient. */
+			stratifier_drop_id(id);
+#ifdef HAVE_SV2
+			sv2_strat_drop_client(id);
+#endif
 			free(buf);
 			return;
 		}
