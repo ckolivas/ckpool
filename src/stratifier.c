@@ -6876,12 +6876,17 @@ static void add_submit(stratum_instance_t *client, const double diff, const bool
 
 	tv_time(&now_t);
 
+	/* A proxy's current workbase can go while its shares are handled,
+	 * leaving none to cap the diff with, which then isn't changed */
+	network_diff = 0;
 	ck_rlock(&sdata->workbase_lock);
 	next_blockid = sdata->workbase_id;
-	if (ckpool.proxy)
-		network_diff = sdata->current_workbase->diff;
-	else
-		network_diff = sdata->current_workbase->network_diff;
+	if (likely(sdata->current_workbase)) {
+		if (ckpool.proxy)
+			network_diff = sdata->current_workbase->diff;
+		else
+			network_diff = sdata->current_workbase->network_diff;
+	}
 	ck_runlock(&sdata->workbase_lock);
 
 	if (unlikely(!client->first_share.tv_sec)) {
@@ -8230,12 +8235,19 @@ static void check_best_diff(sdata_t *sdata, user_instance_t *user,worker_instanc
 	}
 	/* Check against pool's best diff unlocked first, then recheck once
 	 * the mutex is locked. Remote shares can arrive before we have a
-	 * current workbase so check it exists before dereferencing it. */
-	if (sdiff > sdata->stats.best_diff && likely(sdata->current_workbase)) {
+	 * current workbase, and it can change at any time, so read it under
+	 * its lock. */
+	if (sdiff > sdata->stats.best_diff) {
+		double network_diff = 0;
+
+		ck_rlock(&sdata->workbase_lock);
+		if (likely(sdata->current_workbase))
+			network_diff = sdata->current_workbase->network_diff;
+		ck_runlock(&sdata->workbase_lock);
 		/* Don't set pool best diff if it's a block since we will have
 		 * reset it to zero. */
 		mutex_lock(&sdata->stats_lock);
-		if (unlikely(sdiff > sdata->stats.best_diff && sdiff < sdata->current_workbase->network_diff))
+		if (unlikely(sdiff > sdata->stats.best_diff && sdiff < network_diff))
 			sdata->stats.best_diff = sdiff;
 		mutex_unlock(&sdata->stats_lock);
 	}
