@@ -8787,7 +8787,10 @@ static void parse_method(sdata_t *sdata, stratum_instance_t *client,
 	if (unlikely(cmdmatch(method, "mining.passthrough"))) {
 		char buf[256];
 
-		if (!ckpool.passthroughserver[client->server] || ckpool.proxy || ckpool.node) {
+		/* A subclient inherits its passthrough's server, so it would
+		 * otherwise pass this as one itself */
+		if (subclient(client_id) || !ckpool.passthroughserver[client->server] ||
+		    ckpool.proxy || ckpool.node) {
 			LOGNOTICE("Dropping client %s %s trying to connect as passthrough on non passthrough server %d",
 				  client->identity, client->address, client->server);
 			connector_drop_client(client_id);

@@ -832,6 +832,9 @@ static void strip_reserved_keys(yyjson_mut_val *root, const bool strip_address)
 {
 	yyjson_mut_obj_remove_key(root, "client_id");
 	yyjson_mut_obj_remove_key(root, "server");
+	/* Only a passthrough may carry SV2 frames, read before this, so an SV1
+	 * client behind one can't pass them upstream as its own */
+	yyjson_mut_obj_remove_key(root, "sv2");
 	if (strip_address)
 		yyjson_mut_obj_remove_key(root, "address");
 }
