@@ -7317,7 +7317,11 @@ bool stratifier_sv2_user_work(void *wbref, int64_t instance_id, struct sv2_work_
 	}
 	if (snap->coinb2len < 0)
 		return false;
-	/* Without the session, the pool's own coinb2 serves, but there's no
+	/* A session that has gone gets nothing, as the pool's own coinb2 would
+	 * leave out its solo payout */
+	if (!found && instance_id)
+		return false;
+	/* Without a session, the pool's own coinb2 serves, but there's no
 	 * enonce1 for a merkle root */
 	if (!merkle_root)
 		return true;
