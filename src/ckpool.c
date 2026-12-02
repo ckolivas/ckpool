@@ -1096,22 +1096,31 @@ static void create_process_unixsock(proc_instance_t *pi)
 	open_process_sock(pi, us);
 }
 
+/* Allocated, as socket_dir is any length it's given as */
+static char *namepid_path(const proc_instance_t *pi)
+{
+	char *path;
+
+	ASPRINTF(&path, "%s%s.pid", ckpool.socket_dir, pi->processname);
+	return path;
+}
+
 static void write_namepid(proc_instance_t *pi)
 {
-	char s[256];
+	char *s = namepid_path(pi);
 
 	pi->pid = getpid();
-	sprintf(s, "%s%s.pid", ckpool.socket_dir, pi->processname);
 	if (!write_pid(s, pi, pi->pid, pi->oldpid))
 		quit(1, "Failed to write %s pid %d", pi->processname, pi->pid);
+	free(s);
 }
 
 static void rm_namepid(const proc_instance_t *pi)
 {
-	char s[256];
+	char *s = namepid_path(pi);
 
-	sprintf(s, "%s%s.pid", ckpool.socket_dir, pi->processname);
 	unlink(s);
+	free(s);
 }
 
 static void launch_logger(void)
@@ -1885,11 +1894,10 @@ static void parse_config(void)
 
 static void manage_old_instance(proc_instance_t *pi)
 {
+	char *path = namepid_path(pi);
 	struct stat statbuf;
-	char path[256];
 	FILE *fp;
 
-	sprintf(path, "%s%s.pid", ckpool.socket_dir, pi->processname);
 	if (!stat(path, &statbuf)) {
 		int oldpid, ret;
 
@@ -1904,11 +1912,13 @@ static void manage_old_instance(proc_instance_t *pi)
 			if (ckpool.handover) {
 				LOGINFO("Saving pid to be handled at handover");
 				pi->oldpid = oldpid;
+				free(path);
 				return;
 			}
 			terminate_oldpid(pi, oldpid);
 		}
 	}
+	free(path);
 }
 
 static void prepare_child(proc_instance_t *pi, void *process, char *name)
@@ -2466,13 +2476,14 @@ int main(int argc, char **argv)
 		quit(1, "Failed to make log directory %s", ckpool.logdir);
 
 	/* Create the user logdir */
-	sprintf(buf, "%s/users", ckpool.logdir);
+	if (snprintf(buf, sizeof(buf), "%s/users", ckpool.logdir) >= (int)sizeof(buf))
+		quit(1, "Log directory %s is too long", ckpool.logdir);
 	ret = mkdir(buf, 0750);
 	if (ret && errno != EEXIST)
 		quit(1, "Failed to make user log directory %s", buf);
 
 	/* Create the pool logdir */
-	sprintf(buf, "%s/pool", ckpool.logdir);
+	snprintf(buf, sizeof(buf), "%s/pool", ckpool.logdir);
 	ret = mkdir(buf, 0750);
 	if (ret && errno != EEXIST)
 		quit(1, "Failed to make pool log directory %s", buf);

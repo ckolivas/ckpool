@@ -1452,7 +1452,7 @@ void realloc_strcat(char **ptr, const char *s)
 	void *new_ptr;
 	char *ofs;
 
-	if (unlikely(!*s)) {
+	if (unlikely(!s || !*s)) {
 		LOGWARNING("Passed empty pointer to realloc_strcat");
 		return;
 	}
@@ -1487,10 +1487,12 @@ void realloc_strcat(char **ptr, const char *s)
 
 void trail_slash(char **buf)
 {
-	int ofs;
+	size_t len;
 
-	ofs = strlen(*buf) - 1;
-	if (memcmp(*buf + ofs, "/", 1))
+	if (unlikely(!buf || !*buf))
+		return;
+	len = strlen(*buf);
+	if (!len || (*buf)[len - 1] != '/')
 		realloc_strcat(buf, "/");
 }
 

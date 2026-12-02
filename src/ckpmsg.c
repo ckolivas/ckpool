@@ -128,7 +128,7 @@ int get_line(char **buf)
 	/* If we're not reading from a terminal, parse lines at a time allowing
 	 * us to script usage of ckpmsg */
 	if (!isatty(fileno((FILE *)stdin))) do {
-		size_t n;
+		size_t n = 0;
 
 		dealloc(*buf);
 		len = getline(buf, &n, stdin);
@@ -136,8 +136,10 @@ int get_line(char **buf)
 			dealloc(*buf);
 			goto out;
 		}
+		/* A line can begin with a NUL */
 		len = strlen(*buf);
-		(*buf)[--len] = '\0'; // Strip \n
+		if (len && (*buf)[len - 1] == '\n')
+			(*buf)[--len] = '\0'; // Strip \n
 		goto out;
 	} while (42);
 
