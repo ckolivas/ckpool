@@ -1099,6 +1099,9 @@ static void open_process_sock(const proc_instance_t *pi, unixsock_t *us)
 		quit(1, "Failed to open %s socket", pi->sockname);
 	if (chown(us->path, -1, ckpool.gr_gid))
 		quit(1, "Failed to set %s to group id %d", us->path, ckpool.gr_gid);
+	/* Only once it's the right group */
+	if (chmod(us->path, S_IRWXU | S_IRWXG))
+		quit(1, "Failed to give group id %d access to %s", ckpool.gr_gid, us->path);
 }
 
 static void create_process_unixsock(proc_instance_t *pi)

@@ -900,9 +900,10 @@ void _close_unix_socket(int *sockd, const char *server_path)
 	_Close(sockd);
 }
 
+/* Open a unix socket at server_path only its owner can use, which it can
+ * then give its group as it needs. */
 int _open_unix_server(const char *server_path, const char *file, const char *func, const int line)
 {
-	mode_t mode = S_IRWXU | S_IRWXG; // Owner+Group RWX
 	struct sockaddr_un serveraddr;
 	int sockd = -1, len, ret;
 	struct stat buf;
@@ -942,13 +943,16 @@ int _open_unix_server(const char *server_path, const char *file, const char *fun
 	serveraddr.sun_family = AF_UNIX;
 	strcpy(serveraddr.sun_path, server_path);
 
-	/* Others never have access, not even between bind and chmod */
-	{
-		mode_t old_umask = umask(S_IRWXO);
-
-		ret = bind(sockd, (struct sockaddr *)&serveraddr, sizeof(serveraddr));
-		umask(old_umask);
+	/* Linux creates it with the socket's own mode, less the umask, so no
+	 * one else ever has access, not even between bind and chmod. The
+	 * umask itself is the whole process's, so is left alone. */
+	if (unlikely(fchmod(sockd, S_IRWXU))) {
+		LOGERR("Failed to set socket mode in open_unix_server");
+		close(sockd);
+		sockd = -1;
+		goto out;
 	}
+	ret = bind(sockd, (struct sockaddr *)&serveraddr, sizeof(serveraddr));
 	if (unlikely(ret < 0)) {
 		LOGERR("Failed to bind to socket in open_unix_server");
 		close_unix_socket(sockd, server_path);
@@ -956,7 +960,7 @@ int _open_unix_server(const char *server_path, const char *file, const char *fun
 		goto out;
 	}
 
-	ret = chmod(server_path, mode);
+	ret = chmod(server_path, S_IRWXU);
 	if (unlikely(ret < 0)) {
 		LOGERR("Failed to set mode in open_unix_server");
 		close_unix_socket(sockd, server_path);
