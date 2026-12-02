@@ -983,7 +983,13 @@ bool _send_yyjson_msg(connsock_t *cs, yyjson_mut_doc *doc, const char *file, con
 		LOGWARNING("Empty yyjson write in send_yyjson_msg from %s %s:%d", file, func, line);
 		goto out;
 	}
-	LOGDEBUG("Sending json msg: %s", s);
+	/* An upstream authorise has its password */
+	if (ckpool.loglevel >= LOG_DEBUG) {
+		if (strstr(s, "\"mining.authorize\""))
+			LOGDEBUG("Sending json msg: mining.authorize");
+		else
+			LOGDEBUG("Sending json msg: %s", s);
+	}
 	sent = write_socket(cs->fd, s, len);
 	if (sent != (int)len) {
 		LOGNOTICE("Failed to send %d bytes sent %d in send_yyjson_msg", (int)len, sent);

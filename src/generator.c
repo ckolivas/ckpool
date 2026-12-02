@@ -5986,18 +5986,19 @@ static void parse_globaluser(gdata_t *gdata, const char *buf)
 	 * spaces that a %s would stop at */
 	if (sscanf(buf, "%d:%d:%"PRId64":%n", &proxyid, &userid, &clientid, &ofs) != 3 ||
 	    !ofs || unlikely(clientid < 0 || userid < 0 || proxyid < 0)) {
-		LOGWARNING("Failed to parse_globaluser ids from command %s", buf);
+		/* Not the command, which has a password */
+		LOGWARNING("Failed to parse_globaluser ids from command");
 		return;
 	}
 	pass = strdupa(buf + ofs);
 	username = strsep(&pass, ",");
-	if (unlikely(!username || !pass)) {
-		LOGWARNING("Failed to parse_globaluser username from command %s", buf);
+	if (unlikely(!username || !*username || !pass)) {
+		LOGWARNING("Failed to parse_globaluser username for user %d", userid);
 		return;
 	}
 
-	LOGDEBUG("Checking userproxy proxy %d user %d:%"PRId64" worker %s pass %s",
-		 proxyid, userid, clientid, username, pass);
+	LOGDEBUG("Checking userproxy proxy %d user %d:%"PRId64" worker %s",
+		 proxyid, userid, clientid, username);
 
 	if (unlikely(proxyid >= ckpool.proxies)) {
 		LOGWARNING("Trying to find non-existent proxy id %d in parse_globaluser", proxyid);
@@ -6065,7 +6066,11 @@ retry:
 	} while (!umsg);
 
 	buf = umsg->buf;
-	LOGDEBUG("Proxy received request: %s", buf);
+	/* These have passwords */
+	if (cmdmatch(buf, "globaluser") || cmdmatch(buf, "addproxy"))
+		LOGDEBUG("Proxy received request: %.*s", (int)strcspn(buf, "=:"), buf);
+	else
+		LOGDEBUG("Proxy received request: %s", buf);
 	if (cmdmatch(buf, "stats")) {
 		send_stats(gdata, umsg->sockd);
 	} else if (cmdmatch(buf, "list")) {
