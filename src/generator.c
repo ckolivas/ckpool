@@ -5565,13 +5565,6 @@ static void add_userproxy(gdata_t *gdata, const int userid,
 	prepare_proxy(proxy);
 }
 
-/* What follows a command and its separator, or nothing if the message is
- * no longer than that */
-static char *cmd_arg(char *buf, const size_t len)
-{
-	return strlen(buf) > len ? buf + len : buf + strlen(buf);
-}
-
 static void parse_addproxy(gdata_t *gdata, const int sockd, const char *buf)
 {
 	char *url = NULL, *auth = NULL, *pass = NULL;
@@ -6076,21 +6069,21 @@ retry:
 	} else if (cmdmatch(buf, "list")) {
 		send_list(gdata, umsg->sockd);
 	} else if (cmdmatch(buf, "sublist")) {
-		send_sublist(gdata, umsg->sockd, cmd_arg(buf, 8));
+		send_sublist(gdata, umsg->sockd, cmdarg(buf, "sublist"));
 	} else if (cmdmatch(buf, "addproxy")) {
-		parse_addproxy(gdata, umsg->sockd, cmd_arg(buf, 9));
+		parse_addproxy(gdata, umsg->sockd, cmdarg(buf, "addproxy"));
 	} else if (cmdmatch(buf, "delproxy")) {
-		parse_delproxy(gdata, umsg->sockd, cmd_arg(buf, 9));
+		parse_delproxy(gdata, umsg->sockd, cmdarg(buf, "delproxy"));
 	} else if (cmdmatch(buf, "enableproxy")) {
-		parse_ableproxy(gdata, umsg->sockd, cmd_arg(buf, 12), false);
+		parse_ableproxy(gdata, umsg->sockd, cmdarg(buf, "enableproxy"), false);
 	} else if (cmdmatch(buf, "disableproxy")) {
-		parse_ableproxy(gdata, umsg->sockd, cmd_arg(buf, 13), true);
+		parse_ableproxy(gdata, umsg->sockd, cmdarg(buf, "disableproxy"), true);
 	} else if (cmdmatch(buf, "proxystats")) {
-		parse_proxystats(gdata, umsg->sockd, cmd_arg(buf, 11));
+		parse_proxystats(gdata, umsg->sockd, cmdarg(buf, "proxystats"));
 	} else if (cmdmatch(buf, "subproxystats")) {
 		send_subproxystats(gdata, umsg->sockd);
 	} else if (cmdmatch(buf, "globaluser")) {
-		parse_globaluser(gdata, cmd_arg(buf, 11));
+		parse_globaluser(gdata, cmdarg(buf, "globaluser"));
 	} else if (cmdmatch(buf, "reconnect")) {
 		goto reconnect;
 	} else if (cmdmatch(buf, "submitblock:")) {

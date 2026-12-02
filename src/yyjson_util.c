@@ -305,3 +305,52 @@ yyjson_mut_val *_yyjson_mut_pack_val(const char *file, const char *func, const i
 
 	return val;
 }
+
+/* An {"error": <message>} reply for the control socket API */
+yyjson_mut_doc *yyjson_errormsg(const char *fmt, ...)
+{
+	yyjson_mut_doc *doc = yyjson_mut_doc_new(&ckyyalc);
+	yyjson_mut_val *root = yyjson_mut_obj(doc);
+	char *msg;
+	va_list ap;
+
+	va_start(ap, fmt);
+	VASPRINTF(&msg, fmt, ap);
+	va_end(ap);
+	yyjson_mut_obj_add_strcpy(doc, root, "error", msg);
+	yyjson_mut_doc_set_root(doc, root);
+	dealloc(msg);
+	return doc;
+}
+
+/* The error reply for an API request whose argument failed to parse */
+yyjson_mut_doc *yyjson_encode_errormsg(const yyjson_read_err *err_val)
+{
+	return yyjson_errormsg("Failed to decode JSON at position %zu: %s", err_val->pos,
+			       err_val->msg ? err_val->msg : "unknown error");
+}
+
+/* Send an API reply as one unix message to the client on sockd, freeing doc
+ * whatever happens. A handler that failed to build its reply, leaving doc
+ * NULL, still answers with an error rather than closing on its client. */
+void send_api_yyresponse(yyjson_mut_doc *doc, const int sockd)
+{
+	static const char *write_failed = "{\"error\":\"Failed to write response\"}";
+	char *response;
+
+	if (unlikely(!doc))
+		doc = yyjson_errormsg("Failed to create response");
+	/* A stat that is not finite, or a name that is not valid UTF-8, must
+	 * not cost the whole reply. Allowing invalid UTF-8 alone would copy it
+	 * through as invalid JSON; escaping makes it U+FFFD and the reply
+	 * plain ASCII. */
+	response = yyjson_mut_write(doc, YYJSON_WRITE_INF_AND_NAN_AS_NULL |
+				    YYJSON_WRITE_ALLOW_INVALID_UNICODE |
+				    YYJSON_WRITE_ESCAPE_UNICODE, NULL);
+	yyjson_mut_doc_free(doc);
+	if (unlikely(!response))
+		LOGWARNING("Failed to write API response");
+	if (sockd >= 0)
+		send_unix_msg(sockd, response ? response : write_failed);
+	dealloc(response);
+}

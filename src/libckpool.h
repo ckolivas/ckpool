@@ -653,6 +653,7 @@ uchar *base642bin(const char *src, size_t *outlen);
 void b58tobin(char *b58bin, const char *b58);
 int safecmp(const char *a, const char *b);
 bool cmdmatch(const char *buf, const char *cmd);
+const char *cmdarg(const char *buf, const char *cmd);
 
 int address_to_txn(char *p2h, const char *addr, const bool script, const bool segwit);
 bool txn_to_address(char *addr, const size_t alen, const uchar *script, const int slen,

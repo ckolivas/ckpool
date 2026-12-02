@@ -1,11 +1,14 @@
 AM_CPPFLAGS = -I$(top_srcdir)/src -I$(top_builddir)
 LDADD = $(top_srcdir)/src/libckpool.a
 
-check_PROGRAMS = sha256 validate_address reject_stats base64
-TESTS = sha256 validate_address reject_stats base64
+check_PROGRAMS = sha256 validate_address reject_stats base64 cmdarg api_reply
+TESTS = sha256 validate_address reject_stats base64 cmdarg api_reply
 
 sha256_SOURCES = sha256.c
 base64_SOURCES = base64.c
+cmdarg_SOURCES = cmdarg.c
+# Replies only; no ckpool is started.
+api_reply_SOURCES = api_reply.c $(top_srcdir)/src/yyjson.c $(top_srcdir)/src/yyjson_util.c
 # Include the stratifier to exercise its actual per-client accounting path;
 # discard unrelated server entry points and their dependencies when linking.
 reject_stats_SOURCES = reject_stats.c

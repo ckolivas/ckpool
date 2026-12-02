@@ -482,13 +482,6 @@ struct apimsg {
 };
 
 //static inline void ckpool_api(apimsg_t __maybe_unused *apimsg) {};
-static inline yyjson_mut_doc *yyjson_encode_errormsg(yyjson_read_err __maybe_unused *err_val) { return NULL; };
-static inline yyjson_mut_doc *yyjson_errormsg(const char __maybe_unused *fmt, ...) { return NULL; };
-static inline void send_api_yyresponse(yyjson_mut_doc *doc, const int __maybe_unused sockd)
-{
-	if (doc)
-		yyjson_mut_doc_free(doc);
-};
 
 /* Subclients have client_ids in the high bits. Returns the value of the parent
  * client if one exists. */

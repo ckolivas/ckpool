@@ -14,6 +14,11 @@ yyjson_mut_val *_yyjson_mut_pack_val(const char *file, const char *func, const i
 				     const char *types, yyjson_mut_doc *doc, const char *fmt, ...);
 extern const yyjson_alc ckyyalc;
 
+/* Control socket API replies */
+yyjson_mut_doc *yyjson_errormsg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+yyjson_mut_doc *yyjson_encode_errormsg(const yyjson_read_err *err_val);
+void send_api_yyresponse(yyjson_mut_doc *doc, const int sockd);
+
 /* Map a pack argument to the format specifier class it satisfies: 's' for
  * strings, 'i' for int sized integers (including bool for 'b'), 'I' for 64
  * bit integers, 'f' for floating point and 'o' for yyjson values.

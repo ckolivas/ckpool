@@ -5594,6 +5594,7 @@ retry:
 		LOGDEBUG("Stratifier received stats request");
 		msg = stratifier_stats(sdata);
 		send_unix_msg(umsg->sockd, msg);
+		dealloc(msg);
 		goto retry;
 	}
 	/* Parse API commands here to return a message to sockd */
@@ -5610,31 +5611,31 @@ retry:
 		goto retry;
 	}
 	if (cmdmatch(buf, "getclient")) {
-		getclient(sdata, buf + 10, &umsg->sockd);
+		getclient(sdata, cmdarg(buf, "getclient"), &umsg->sockd);
 		goto retry;
 	}
 	if (cmdmatch(buf, "getuser")) {
-		getuser(sdata, buf + 8, &umsg->sockd);
+		getuser(sdata, cmdarg(buf, "getuser"), &umsg->sockd);
 		goto retry;
 	}
 	if (cmdmatch(buf, "getworker")) {
-		getworker(sdata, buf + 10, &umsg->sockd);
+		getworker(sdata, cmdarg(buf, "getworker"), &umsg->sockd);
 		goto retry;
 	}
 	if (cmdmatch(buf, "userclients")) {
-		userclients(sdata, buf + 12, &umsg->sockd);
+		userclients(sdata, cmdarg(buf, "userclients"), &umsg->sockd);
 		goto retry;
 	}
 	if (cmdmatch(buf, "workerclients")) {
-		workerclients(sdata, buf + 14, &umsg->sockd);
+		workerclients(sdata, cmdarg(buf, "workerclients"), &umsg->sockd);
 		goto retry;
 	}
 	if (cmdmatch(buf, "getproxy")) {
-		getproxy(sdata, buf + 9, &umsg->sockd);
+		getproxy(sdata, cmdarg(buf, "getproxy"), &umsg->sockd);
 		goto retry;
 	}
 	if (cmdmatch(buf, "setproxy")) {
-		setproxy(sdata, buf + 9, &umsg->sockd);
+		setproxy(sdata, cmdarg(buf, "setproxy"), &umsg->sockd);
 		goto retry;
 	}
 	if (cmdmatch(buf, "poolstats")) {
@@ -5642,11 +5643,11 @@ retry:
 		goto retry;
 	}
 	if (cmdmatch(buf, "proxyinfo")) {
-		proxyinfo(sdata, buf + 10, &umsg->sockd);
+		proxyinfo(sdata, cmdarg(buf, "proxyinfo"), &umsg->sockd);
 		goto retry;
 	}
 	if (cmdmatch(buf, "ucinfo")) {
-		user_clientinfo(sdata, buf + 7, &umsg->sockd);
+		user_clientinfo(sdata, cmdarg(buf, "ucinfo"), &umsg->sockd);
 		goto retry;
 	}
 	if (cmdmatch(buf,"uptime")) {
@@ -5654,7 +5655,7 @@ retry:
 		goto retry;
 	}
 	if (cmdmatch(buf, "wcinfo")) {
-		worker_clientinfo(sdata, buf + 7, &umsg->sockd);
+		worker_clientinfo(sdata, cmdarg(buf, "wcinfo"), &umsg->sockd);
 		goto retry;
 	}
 
