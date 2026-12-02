@@ -240,7 +240,7 @@ void logmsg(int loglevel, const char *fmt, ...);
 	LEN = strlen(BUF); \
 	while (LEN > 0) { \
 		char tmp42[__siz] = {}; \
-		int CPY = MIN(LEN, DEFLOGBUFSIZ - 2); \
+		int CPY = MIN(LEN, (__siz) - 1); \
 		memcpy(tmp42, BUF + OFFSET, CPY); \
 		logmsg(__lvl, "%s", tmp42);\
 		OFFSET += CPY; \
