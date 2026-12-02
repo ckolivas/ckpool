@@ -960,7 +960,14 @@ static void passthrough_sv2_recv(cdata_t *cdata, client_instance_t *client,
 	 * Subclients share the passthrough's server for listen port policy,
 	 * as SV1 passthrough subclients do. */
 	if (address) {
-		if (strlen(address) >= INET6_ADDRSTRLEN)
+		struct in6_addr a6;
+		struct in_addr a4;
+
+		/* It decides the subclient's source for channel limits, so it
+		 * must be an address, not anything the passthrough likes */
+		if (strlen(address) >= INET6_ADDRSTRLEN ||
+		    (inet_pton(AF_INET, address, &a4) != 1 &&
+		     inet_pton(AF_INET6, address, &a6) != 1))
 			address = client->address_name;
 		sv2_strat_note_client(passthrough_id, address, client->server);
 	}
