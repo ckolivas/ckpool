@@ -616,6 +616,43 @@ static void check_missing_rounds(void)
 	client_put(c);
 }
 
+/* No one address can hold more than its share of tokens, reclaiming its own
+ * unused ones first, while other addresses are unaffected */
+static void check_source_quota(void)
+{
+	struct sv2_jd_token *t, *spare;
+	int i;
+
+	sv2_jd_note_client(91, "192.0.2.91", 0);
+	sv2_jd_note_client(92, "192.0.2.91", 0);
+	sv2_jd_note_client(93, "192.0.2.93", 0);
+	ensure_lock();
+	mutex_lock(&jd_lock);
+	spare = allocate_token(91);
+	for (i = 1; i < SV2_JD_MAX_SOURCE_TOKENS; i++) {
+		t = allocate_token(i & 1 ? 91 : 92);
+		t->latest_snapshot = true;	/* Can't be reclaimed */
+	}
+	assert(client_source_locked(91, false)->tokens == SV2_JD_MAX_SOURCE_TOKENS);
+	assert(source_room_locked(92, NULL) && !find_token_locked(spare->token, spare->token_len));
+	allocate_token(92)->latest_snapshot = true;
+	assert(!source_room_locked(91, NULL) && !source_room_locked(92, NULL));
+	assert(source_room_locked(93, NULL));
+	mutex_unlock(&jd_lock);
+	for (i = 91; i <= 93; i++) {
+		struct sv2_jd_token *tmp;
+
+		mutex_lock(&jd_lock);
+		DL_FOREACH_SAFE2(client_tokens_locked(i), t, tmp, client_next)
+			t->latest_snapshot = false;
+		mutex_unlock(&jd_lock);
+		sv2_jd_drop_client(i);
+	}
+	mutex_lock(&jd_lock);
+	assert(!client_source_locked(91, false));
+	mutex_unlock(&jd_lock);
+}
+
 /* Provided transactions are hashed, matched and cached without jd_lock, then
  * a solo session that has passed checkBlock accepts the declare */
 static void check_provide_missing(void)
@@ -788,6 +825,7 @@ int main(void)
 	check_coalesce();
 	check_provide_missing();
 	check_missing_rounds();
+	check_source_quota();
 	check_shared_validation();
 	check_token_lists();
 	{

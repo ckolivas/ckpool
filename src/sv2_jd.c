@@ -71,6 +71,10 @@
 #define SV2_JD_TOKEN_TTL_UNDECLARED_SECS	7200	/* 2h unused/queued */
 #define SV2_JD_TOKEN_TTL_DECLARED_SECS	3600	/* 1h metadata, except latest */
 #define SV2_JD_MAX_TOKENS_GLOBAL	4096
+/* Tokens clients from any one address may hold, so connecting from one
+ * address many times can't fill the whole table with tokens that can't be
+ * reclaimed */
+#define SV2_JD_MAX_SOURCE_TOKENS	512
 #define SV2_JD_MAX_TOKEN_SNAPSHOT_BYTES_GLOBAL	(512ULL << 20) /* 512 MiB */
 #define SV2_JD_MAX_TOKEN_SNAPSHOT_BYTES_CLIENT	(64ULL << 20)  /* 64 MiB */
 #define SV2_JD_DEFAULT_ENONCE_LEN	8
@@ -197,6 +201,7 @@ struct sv2_jd_token {
 	uint8_t token[SV2_MAX_JOB_TOKEN];
 	uint8_t token_len;
 	int64_t client_id;	/* Fixed once hashed */
+	struct jd_source *source;	/* Its client's address, fixed once hashed */
 	char user_identifier[SV2_MAX_STR_LEN + 1];
 	time_t created;
 	unsigned int job_refs;	/* mining slots and queued shares pin material */
@@ -250,6 +255,14 @@ struct jd_client_tokens {
 	struct sv2_jd_token *head;
 };
 static struct jd_client_tokens *jd_client_tokens;
+
+/* How many tokens clients from each address hold, under jd_lock */
+struct jd_source {
+	UT_hash_handle hh;
+	char address[INET6_ADDRSTRLEN];
+	unsigned int tokens;
+};
+static struct jd_source *jd_sources;
 static struct sv2_tx_cache_ent *tx_cache;
 static struct sv2_jd_coalesce *jd_coalesce;
 static struct sv2_jd_pending *pending_declares; /* simple linked list */
@@ -270,6 +283,26 @@ static struct sv2_jd_token *client_tokens_locked(int64_t client_id)
 	return ct ? ct->head : NULL;
 }
 
+/* Caller holds jd_lock. The address client_id connected from, as a source
+ * of tokens, if it has any. */
+static struct jd_source *client_source_locked(int64_t client_id, bool create)
+{
+	struct sv2_jd_client *c;
+	const char *address = "";
+	struct jd_source *src;
+
+	HASH_FIND_I64(jd_clients, &client_id, c);
+	if (c)
+		address = c->address;
+	HASH_FIND_STR(jd_sources, address, src);
+	if (!src && create) {
+		src = ckzalloc(sizeof(*src));
+		snprintf(src->address, sizeof(src->address), "%s", address);
+		HASH_ADD_STR(jd_sources, address, src);
+	}
+	return src;
+}
+
 /* Caller holds jd_lock. Add a token to the table and its client's list. */
 static void token_hash_locked(struct sv2_jd_token *tok)
 {
@@ -277,6 +310,8 @@ static void token_hash_locked(struct sv2_jd_token *tok)
 
 	HASH_ADD(hh, jd_tokens, token, SV2_JD_TOKEN_BYTES, tok);
 	jd_token_count++;
+	tok->source = client_source_locked(tok->client_id, true);
+	tok->source->tokens++;
 	HASH_FIND_I64(jd_client_tokens, &tok->client_id, ct);
 	if (!ct) {
 		ct = ckzalloc(sizeof(*ct));
@@ -293,6 +328,11 @@ static void token_unhash_locked(struct sv2_jd_token *tok)
 
 	HASH_DEL(jd_tokens, tok);
 	jd_token_count--;
+	if (likely(tok->source) && !--tok->source->tokens) {
+		HASH_DEL(jd_sources, tok->source);
+		dealloc(tok->source);
+	}
+	tok->source = NULL;
 	HASH_FIND_I64(jd_client_tokens, &tok->client_id, ct);
 	if (likely(ct)) {
 		DL_DELETE2(ct->head, tok, client_prev, client_next);
@@ -738,6 +778,32 @@ static bool free_oldest_unused_global_locked(const struct sv2_jd_token *protect)
 	if (!oldest)
 		return false;
 	free_token_locked(oldest);
+	return true;
+}
+
+/* Caller holds jd_lock. Whether client_id's address may have another token,
+ * reclaiming that address's own unused ones to make room. Like the table,
+ * retained snapshots, pins and protect stay. */
+static bool source_room_locked(int64_t client_id, const struct sv2_jd_token *protect)
+{
+	struct jd_source *src = client_source_locked(client_id, false);
+
+	/* Every client connecting has an address; one without isn't limited */
+	while (src && src->address[0] && src->tokens >= SV2_JD_MAX_SOURCE_TOKENS) {
+		struct sv2_jd_token *t, *tmp, *oldest = NULL;
+
+		HASH_ITER(hh, jd_tokens, t, tmp) {
+			if (t->source != src || t == protect || t->job_refs ||
+			    t->latest_snapshot || t->snapshot_order)
+				continue;
+			if (!oldest || t->created < oldest->created)
+				oldest = t;
+		}
+		if (!oldest)
+			return false;
+		/* Never the source's last token, so src stays */
+		free_token_locked(oldest);
+	}
 	return true;
 }
 
@@ -1519,6 +1585,11 @@ static int token_accept_declare_locked(struct sv2_jd_pending *pend,
 		;
 	if (jd_token_count >= SV2_JD_MAX_TOKENS_GLOBAL) {
 		LOGNOTICE("SV2 JD declare token table full client %"PRId64
+			  " — not replacing declared material", pend->client_id);
+		return 2;
+	}
+	if (!source_room_locked(parent->client_id, parent)) {
+		LOGNOTICE("SV2 JD declare tokens full for client %"PRId64"'s address"
 			  " — not replacing declared material", pend->client_id);
 		return 2;
 	}
@@ -2517,7 +2588,8 @@ static uint8_t *handle_allocate(struct sv2_jd_client *c, const uint8_t *payload,
 	bool limited = false;
 	bool reused = false;
 	bool log_user;
-	bool per_min_hit, global_full;
+	bool per_min_hit, global_full, source_full;
+	struct jd_source *src;
 	const char *reuse_note = NULL;
 	const char *no_payout = NULL;
 
@@ -2565,8 +2637,10 @@ static uint8_t *handle_allocate(struct sv2_jd_client *c, const uint8_t *payload,
 	}
 	per_min_hit = (c->alloc_count >= SV2_JD_MAX_TOKENS_PER_MIN);
 	global_full = (jd_token_count >= SV2_JD_MAX_TOKENS_GLOBAL);
+	src = client_source_locked(c->client_id, false);
+	source_full = src && src->address[0] && src->tokens >= SV2_JD_MAX_SOURCE_TOKENS;
 
-	if (per_min_hit || global_full) {
+	if (per_min_hit || global_full || source_full) {
 		struct sv2_jd_token *t, *oldest_any = NULL;
 
 		limited = true;
@@ -2641,6 +2715,14 @@ static uint8_t *handle_allocate(struct sv2_jd_client *c, const uint8_t *payload,
 			LOGWARNING("SV2 JD AllocateMiningJobToken table full client %"PRId64
 				   " — no unused token slot",
 				   c->client_id);
+			return NULL;
+		}
+		if (!source_room_locked(c->client_id, NULL)) {
+			mutex_unlock(&jd_lock);
+			JD_STAT_INC(allocate_rate_limited);
+			LOGWARNING("SV2 JD AllocateMiningJobToken client %"PRId64" from %s "
+				   "— its address holds %d tokens", c->client_id, c->address,
+				   SV2_JD_MAX_SOURCE_TOKENS);
 			return NULL;
 		}
 		c->alloc_count++;
