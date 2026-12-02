@@ -106,8 +106,14 @@ static yyjson_mut_val *yyjson_mut_pack_value(yyjson_mut_doc *doc,
 			/* Deep copy the value into doc so callers may pass
 			 * values belonging to any document */
 			yyjson_mut_val *obj = va_arg(*ap, yyjson_mut_val *);
-			if (!obj)
-				return NULL;
+
+			/* A missing value, such as the id of a message
+			 * sent without one, is null rather than failing
+			 * the whole document */
+			if (!obj) {
+				val = yyjson_mut_null(doc);
+				break;
+			}
 			val = yyjson_mut_val_mut_copy(doc, obj);
 			if (!val)
 				return NULL;

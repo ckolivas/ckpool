@@ -10128,6 +10128,10 @@ static void sauth_process(json_params_t *jp)
 	}
 
 	ret = parse_authorise(client, jp->yyparams, &err_doc);
+	/* Failing before client_auth() leaves it set, so it could never
+	 * authorise again */
+	if (!ret)
+		client->authorising = false;
 	if (ret) {
 		/* So far okay in remote mode, remainder to be done by upstream
 		 * pool */
