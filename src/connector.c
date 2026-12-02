@@ -1247,17 +1247,15 @@ reparse:
 		yyjson_doc_free(sdoc);
 
 		if (client->passthrough) {
-			double subclient_id = yyjson_mut_get_num(yyjson_mut_obj_get(root, "client_id"));
-			int64_t passthrough_id;
+			int64_t subclient_id, passthrough_id;
 
 			/* Sanitise the remotely supplied subclient id which may
-			 * only occupy the lower 32 bits, avoiding undefined
-			 * behaviour casting out of range values and preventing
-			 * bits being set in another client's id space. NaN
-			 * fails both comparisons here. */
-			if (unlikely(!(subclient_id >= 0 && subclient_id < 4294967296.0)))
+			 * only occupy the lower 32 bits, preventing bits being
+			 * set in another client's id space. */
+			if (unlikely(!yyjson_mut_obj_get_int64(&subclient_id, root, "client_id") ||
+				     subclient_id < 0 || subclient_id > 0xffffffffll))
 				subclient_id = 0;
-			passthrough_id = (client->id << 32) | (int64_t)subclient_id;
+			passthrough_id = (client->id << 32) | subclient_id;
 #ifdef HAVE_SV2
 			if (!ckpool.proxy) {
 				const char *method;
@@ -2358,8 +2356,15 @@ static void client_yymessage_processor(yyjson_mut_doc *doc)
 		return;
 	}
 	root = yyjson_mut_doc_get_root(doc);
-	/* Extract the client id from the json message and remove its entry */
-	client_id = yyjson_mut_get_num(yyjson_mut_obj_get(root, "client_id"));
+	/* Extract the client id from the json message and remove its entry.
+	 * It must be an exact integer: a passthrough subclient's id stops
+	 * fitting a double exactly once its passthrough's id reaches 2^21, and
+	 * converting an out of range double raises a fatal FE_INVALID. */
+	if (unlikely(!yyjson_mut_obj_get_int64(&client_id, root, "client_id"))) {
+		LOGWARNING("Connector dropping message without an integer client_id");
+		yyjson_mut_doc_free(doc);
+		return;
+	}
 #ifdef HAVE_SV2
 	if (sv2_passthrough()) {
 		const char *b64 = yyjson_mut_get_str(yyjson_mut_obj_get(root, "sv2"));
