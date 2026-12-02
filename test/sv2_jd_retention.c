@@ -528,6 +528,94 @@ static void check_shared_validation(void)
 	sv2_jd_drop_client(88);
 }
 
+/* A pending for client_id waiting on ntx transactions, each 64 bytes of
+ * seed + its position, queued as handle_declare would */
+static void queue_missing(int64_t client_id, uint32_t request_id, uint8_t seed, int ntx)
+{
+	struct sv2_jd_pending p = {0};
+	uint8_t tx[64];
+	int i;
+
+	p.client_id = client_id;
+	p.request_id = request_id;
+	p.coinbase_tx_prefix_len = p.coinbase_tx_suffix_len = 1;
+	p.coinbase_tx_prefix = ckzalloc(1);
+	p.coinbase_tx_suffix = ckzalloc(1);
+	p.wtxid_count = ntx;
+	p.wtxid_list = ckzalloc(32 * ntx);
+	p.missing = ckalloc(sizeof(*p.missing) * ntx);
+	for (i = 0; i < ntx; i++) {
+		memset(tx, seed + i, sizeof(tx));
+		gen_hash(tx, p.wtxid_list + 32 * i, sizeof(tx));
+		p.missing[i] = i;
+	}
+	pending_alloc_tx_slots(&p);
+	p.missing_count = ntx;
+	p.missing_rounds = 1;
+	p.awaiting_missing = true;
+	p.created = time(NULL);
+	ensure_lock();
+	mutex_lock(&jd_lock);
+	pending_declares = ckrealloc(pending_declares, (pending_n + 1) * sizeof(*pending_declares));
+	pending_declares[pending_n++] = p;
+	mutex_unlock(&jd_lock);
+}
+
+/* Answer request_id with the one transaction made from byte, returning the
+ * type of reply, or 0 for none */
+static int provide_one(struct sv2_jd_client *c, uint32_t request_id, uint8_t byte)
+{
+	struct sv2_provide_missing_transactions_success ok = {0};
+	uint8_t tx[64], *txs[1] = {tx}, *payload, *reply;
+	uint32_t lens[1] = {sizeof(tx)};
+	size_t len, rlen = 0;
+	int type = 0;
+
+	memset(tx, byte, sizeof(tx));
+	ok.request_id = request_id;
+	ok.tx_count = 1;
+	ok.transactions = txs;
+	ok.tx_lens = lens;
+	len = sv2_provide_missing_tx_success_encoded_size(&ok);
+	payload = ckalloc(len);
+	assert(sv2_encode_provide_missing_transactions_success(payload, len, &len, &ok));
+	reply = handle_provide_missing_success(c, payload, len, &rlen);
+	if (reply) {
+		assert(rlen > 2);
+		type = reply[2];
+		free(reply);
+	}
+	dealloc(payload);
+	return type;
+}
+
+/* Missing transactions are only asked for again when some were provided,
+ * and only so many times, and never for a client that has gone */
+static void check_missing_rounds(void)
+{
+	struct sv2_jd_client *c = client_get(79, true);
+
+	c->setup_ok = c->full_template = true;
+	/* Nothing it was asked for */
+	queue_missing(79, 10, 0x10, 4);
+	assert(provide_one(c, 10, 0x20) == SV2_MSG_DECLARE_MINING_JOB_ERROR && !pending_n);
+
+	/* Progress each time, but only three rounds */
+	queue_missing(79, 11, 0x30, 4);
+	assert(provide_one(c, 11, 0x30) == SV2_MSG_PROVIDE_MISSING_TRANSACTIONS);
+	assert(pending_n == 1 && pending_declares[0].missing_rounds == 2 &&
+	       pending_declares[0].missing_count == 3);
+	assert(provide_one(c, 11, 0x31) == SV2_MSG_PROVIDE_MISSING_TRANSACTIONS);
+	assert(pending_n == 1 && pending_declares[0].missing_rounds == 3);
+	assert(provide_one(c, 11, 0x32) == SV2_MSG_DECLARE_MINING_JOB_ERROR && !pending_n);
+
+	/* Dropped while its transactions were hashed */
+	sv2_jd_drop_client(79);
+	queue_missing(79, 12, 0x40, 2);
+	assert(!provide_one(c, 12, 0x40) && !pending_n);
+	client_put(c);
+}
+
 /* Provided transactions are hashed, matched and cached without jd_lock, then
  * a solo session that has passed checkBlock accepts the declare */
 static void check_provide_missing(void)
@@ -699,6 +787,7 @@ int main(void)
 	check_needs_commit();
 	check_coalesce();
 	check_provide_missing();
+	check_missing_rounds();
 	check_shared_validation();
 	check_token_lists();
 	{

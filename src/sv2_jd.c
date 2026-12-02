@@ -94,6 +94,9 @@
 #define SV2_JD_COALESCE_MAX		256
 /* Drop pending ProvideMissing waits that never complete. */
 #define SV2_JD_PENDING_TTL_SECS		300
+/* A declare may ask for missing transactions this many times, and only again
+ * when the last answer provided some of them. */
+#define SV2_JD_MAX_MISSING_ROUNDS	3
 /* Bound in-flight ProvideMissing state (memory / incomplete declares). */
 #define SV2_JD_MAX_PENDING_GLOBAL	128
 #define SV2_JD_MAX_PENDING_PER_CLIENT	8
@@ -180,6 +183,7 @@ struct sv2_jd_pending {
 	/* Positions still missing (shrunk as cache fills) */
 	uint16_t *missing;
 	uint16_t missing_count;
+	uint8_t missing_rounds;	/* ProvideMissingTransactions sent */
 	bool awaiting_missing;
 	/* The token's payout script, which every coinbase this declare could
 	 * be validated as must fund. None if payout_script_len is 0. */
@@ -2964,6 +2968,11 @@ static uint8_t *handle_declare(struct sv2_jd_client *c, const uint8_t *payload,
 	if (nmiss > 0) {
 		struct sv2_provide_missing_transactions pm;
 
+		if (unlikely(!client_live_locked(c))) {
+			mutex_unlock(&jd_lock);
+			free_jd_pending_fields(&pend_local);
+			return NULL;
+		}
 		if (!pending_may_add_locked(c->client_id)) {
 			mutex_unlock(&jd_lock);
 			free_jd_pending_fields(&pend_local);
@@ -2977,6 +2986,7 @@ static uint8_t *handle_declare(struct sv2_jd_client *c, const uint8_t *payload,
 		pend_local.missing = ckalloc(sizeof(uint16_t) * nmiss);
 		memcpy(pend_local.missing, missing, sizeof(uint16_t) * nmiss);
 		pend_local.missing_count = nmiss;
+		pend_local.missing_rounds = 1;
 		pend_local.awaiting_missing = true;
 
 		pending_declares = ckrealloc(pending_declares,
@@ -3106,14 +3116,34 @@ static uint8_t *handle_provide_missing_success(struct sv2_jd_client *c,
 		uint8_t pbuf[65536];
 		size_t plen = 0;
 
+		/* Each round can hash megabytes of transactions, so a client
+		 * that doesn't provide what it's asked for can't go on */
+		if (nstill >= pend_copy.missing_count ||
+		    pend_copy.missing_rounds >= SV2_JD_MAX_MISSING_ROUNDS) {
+			LOGNOTICE("SV2 JD ProvideMissing round %u left %u of %u missing "
+				  "client %"PRId64" req=%u", pend_copy.missing_rounds,
+				  nstill, pend_copy.missing_count, c->client_id,
+				  pend_copy.request_id);
+			free_jd_pending_fields(&pend_copy);
+			return error_declare(pend_copy.request_id, "invalid-template",
+					     replylen);
+		}
 		dealloc(pend_copy.missing);
 		pend_copy.missing = ckalloc(sizeof(uint16_t) * nstill);
 		memcpy(pend_copy.missing, still, sizeof(uint16_t) * nstill);
 		pend_copy.missing_count = nstill;
+		pend_copy.missing_rounds++;
 		pend_copy.awaiting_missing = true;
 
 		ensure_lock();
 		mutex_lock(&jd_lock);
+		/* Dropping the client while this was being hashed couldn't find
+		 * it to free */
+		if (unlikely(!client_live_locked(c))) {
+			mutex_unlock(&jd_lock);
+			free_jd_pending_fields(&pend_copy);
+			return NULL;
+		}
 		/*
 		 * Re-queue after providing more txs. Cap is soft here:
 		 * this pending was already removed from the list, so
