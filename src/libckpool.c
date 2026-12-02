@@ -2027,20 +2027,35 @@ static int address_to_scripttxn(char *psh, const char *addr)
 
 static int segaddress_to_txn(char *p2h, const char *addr)
 {
-	int data_len, witdata_len = 0;
-	char *witdata = &p2h[2];
+	int data_len, witdata_len = 0, padbits;
+	char witdata[64];
 	uint8_t data[84];
 
 	if (unlikely(!bech32_decode(data, sizeof(data), &data_len, addr) || data_len < 1)) {
 		LOGWARNING("Failed to decode bech32 address %s in segaddress_to_txn", addr);
 		return 0;
 	}
+	/* Only what BIP141/173 allow, which also keeps the script within
+	 * 42 bytes for callers: version 0 to 16, a program of 2 to 40 bytes,
+	 * 20 or 32 for version 0, and fewer than 5 padding bits, all zero */
+	padbits = (data_len - 1) * 5 % 8;
+	if (unlikely(data[0] > 16 || padbits > 4 ||
+		     (data[data_len - 1] & ((1 << padbits) - 1)))) {
+		LOGWARNING("Invalid witness version or padding in address %s", addr);
+		return 0;
+	}
+	convert_bits(witdata, &witdata_len, data + 1, data_len - 1);
+	if (unlikely(witdata_len < 2 || witdata_len > 40 ||
+		     (!data[0] && witdata_len != 20 && witdata_len != 32))) {
+		LOGWARNING("Invalid witness program length %d in address %s", witdata_len, addr);
+		return 0;
+	}
 	p2h[0] = data[0];
 	/* Witness version is > 0 */
 	if (p2h[0])
 		p2h[0] += 0x50;
-	convert_bits(witdata, &witdata_len, data + 1, data_len - 1);
 	p2h[1] = witdata_len;
+	memcpy(&p2h[2], witdata, witdata_len);
 	return witdata_len + 2;
 }
 

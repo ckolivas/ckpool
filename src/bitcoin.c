@@ -40,6 +40,7 @@ bool validate_address(connsock_t *cs, const char *address, bool *script, bool *s
 	char *rpc_req;
 	bool ret = false;
 
+	*script = *segwit = false;
 	if (unlikely(!address)) {
 		LOGWARNING("Null address passed to validate_address");
 		return ret;
@@ -93,7 +94,7 @@ bool validate_address(connsock_t *cs, const char *address, bool *script, bool *s
 			*script = true;
 		/* Now look to see this isn't a bech32: We can't support
 		 * bech32 without knowing if it's a pubkey or a script */
-		else if (address[0] != '1' && address[0] != 'm')
+		else if (address[0] != '1' && address[0] != 'm' && address[0] != 'n')
 			ret = false;
 		goto out;
 	}

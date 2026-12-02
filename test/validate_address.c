@@ -142,6 +142,31 @@ int main(void)
 	if (address_to_txn(output, valid_address, false, true) != 22 ||
 	    output[0] != 0 || output[1] != 20)
 		fail("valid address script changed");
+	/* BIP350 vectors: the largest and smallest programs fit in 42 bytes */
+	{
+		const struct { const char *addr; int len; } v[] = {
+			{ "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0", 34 },
+			{ "bc1pw508d6qejxtdg4y5r3zarvary0c5xw7kw508d6qejxtdg4y5r3zarvary0c5xw7kt5nd6y", 42 },
+			{ "bc1sw50qgdz25j", 4 },
+			{ "bc1pqqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0sg5tmnz", 34 },
+			/* Valid checksums, but a 16 byte version 0 program, a
+			 * 41 byte program, non zero padding and version 17 */
+			{ "bc1qqqqsyqcyq5rqwzqfpg9scrgwpuk7nx3h", 0 },
+			{ "bc1pqqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0jqgfzyvjz2f389q02am2l", 0 },
+			{ "bc1pqqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc034zlwws", 0 },
+			{ "bc13qqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0s5q3exw", 0 },
+		};
+		unsigned int i;
+
+		for (i = 0; i < sizeof(v) / sizeof(v[0]); i++) {
+			int len = address_to_txn(output, v[i].addr, false, true);
+
+			if (len != v[i].len) {
+				fprintf(stderr, "%s: %d not %d\n", v[i].addr, len, v[i].len);
+				fail("witness program bounds");
+			}
+		}
+	}
 	printf("validate_address: RPC escaping, full input and decoder guards OK\n");
 	return 0;
 }
