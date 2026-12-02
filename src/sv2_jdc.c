@@ -66,6 +66,8 @@ bool sv2_jdc_configured(void)
  * that field belongs to the pool-mode stratifier path and proxy mode never
  * starts it. */
 static mining_ipc_service *jdc_svc;
+/* Held using jdc_svc, as sv2_jdc_stop() may free it */
+static mutex_t jdc_svc_lock;
 static ckmsgq_t *jdc_buildq;
 /* Published by the tip thread while it holds a connection, cleared once it has
  * disconnected, so sv2_jdc_stop() can wait for an orderly teardown. */
@@ -241,6 +243,7 @@ static struct {
 static void jdc_lock_init_once(void)
 {
 	mutex_init(&jdc_lock);
+	mutex_init(&jdc_svc_lock);
 }
 
 static void jdc_declare_template(struct sv2_jdc_template *t);
@@ -579,9 +582,14 @@ static struct sv2_jdc_template *template_build(void)
 	int count = 0, i;
 	uint32_t le;
 
-	if (!jdc_svc || !mining_ipc_service_ready(jdc_svc))
-		return NULL;
-	if (mining_ipc_create_new_block(jdc_svc, &tmpl) || !tmpl)
+	/* Once it has a template the service isn't freed till that's gone */
+	ensure_lock();
+	mutex_lock(&jdc_svc_lock);
+	if (!jdc_svc || !mining_ipc_service_ready(jdc_svc) ||
+	    mining_ipc_create_new_block(jdc_svc, &tmpl))
+		tmpl = NULL;
+	mutex_unlock(&jdc_svc_lock);
+	if (!tmpl)
 		return NULL;
 
 	t = ckzalloc(sizeof(*t));
@@ -2385,7 +2393,9 @@ void sv2_jdc_start(void)
 			   "will keep retrying", ckpool.ipcmining);
 	}
 	ensure_lock();
+	mutex_lock(&jdc_svc_lock);
 	jdc_svc = mining_ipc_service_connect(ckpool.ipcmining);
+	mutex_unlock(&jdc_svc_lock);
 	if (!jdc_svc) {
 		LOGWARNING("JDC failed to start the mining IPC template service on %s",
 			   ckpool.ipcmining);
@@ -2416,13 +2426,17 @@ void sv2_jdc_start(void)
  */
 void sv2_jdc_stop(void)
 {
-	mining_ipc_service *svc = jdc_svc;
+	mining_ipc_service *svc;
 	int waited = 0;
 
-	if (svc) {
-		jdc_svc = NULL;
+	/* Waiting for any template being made with it */
+	ensure_lock();
+	mutex_lock(&jdc_svc_lock);
+	svc = jdc_svc;
+	jdc_svc = NULL;
+	mutex_unlock(&jdc_svc_lock);
+	if (svc)
 		mining_ipc_service_disconnect(svc);
-	}
 	while (jdc_tip_ctx && waited++ < 60)
 		cksleep_ms(50);
 }
