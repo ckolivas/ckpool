@@ -158,6 +158,8 @@ struct user_instance {
 
 	/* A linked list of all connected workers of this user */
 	worker_instance_t *worker_instances;
+	/* The same workers by workername */
+	worker_instance_t *worker_hash;
 
 	int workers;
 	int remote_workers;
@@ -185,10 +187,16 @@ struct user_instance {
 	time_t failed_authtime; /* Last time this username failed to authorise */
 	int auth_backoff; /* How long to reject any auth attempts since last failure */
 	bool throttled; /* Have we begun rejecting auth attempts */
+
+	/* No longer found, to be freed once nothing can still have it */
+	bool buried;
+	time_t buried_at;
+	user_instance_t *dead_next;
 };
 
 /* Combined data from workers with the same workername */
 struct worker_instance {
+	UT_hash_handle hh; /* In its user's worker_hash */
 	user_instance_t *user_instance;
 	char *workername;
 
@@ -217,6 +225,11 @@ struct worker_instance {
 
 	bool idle;
 	bool notified_idle;
+
+	/* No longer found, to be freed once nothing can still have it */
+	bool buried;
+	time_t buried_at;
+	worker_instance_t *dead_next;
 };
 
 typedef struct stratifier_data sdata_t;
@@ -514,6 +527,10 @@ struct stratifier_data {
 	session_t *session_list;
 
 	user_instance_t *user_instances;
+	/* Users and workers that never had a share accepted, buried when their
+	 * last client went, under instance_lock */
+	user_instance_t *dead_users;
+	worker_instance_t *dead_workers;
 
 	/* Protects both stratum and user instances */
 	cklock_t instance_lock;
@@ -2796,6 +2813,81 @@ static void __disconnect_session(sdata_t *sdata, const stratum_instance_t *clien
 
 static void __dec_subclients(sdata_t *sdata, const stratum_instance_t *client);
 
+/* Seconds a buried user or worker is kept before being freed, far longer than
+ * anything that found it, or a dropped client of it, holds it */
+#define RECORD_BURY_SECS	120
+
+/* Users and workers are permanent records, but one that has never had a share
+ * accepted has nothing worth keeping, and an authorise with a new name makes
+ * one, so once its last client goes it's buried: no longer found, and freed
+ * later, as lookups and a dropped client's last users hold it unlocked. Caller
+ * holds instance_lock. */
+static void __bury_worker(sdata_t *sdata, user_instance_t *user, worker_instance_t *worker)
+{
+	if (!worker || worker->buried || worker->instance_count || worker->shares ||
+	    worker->last_share.tv_sec)
+		return;
+	DL_DELETE(user->worker_instances, worker);
+	HASH_DELETE(hh, user->worker_hash, worker);
+	worker->buried = true;
+	worker->buried_at = time(NULL);
+	worker->dead_next = sdata->dead_workers;
+	sdata->dead_workers = worker;
+}
+
+/* As above, once it has no workers left either. A userproxy user keeps its
+ * id, which its own upstream proxy is known by, and one that failed to
+ * authorise keeps the backoff that throttles it. */
+static void __bury_user(sdata_t *sdata, user_instance_t *user)
+{
+	if (ckpool.userproxy || user->buried || user->clients || user->worker_instances ||
+	    user->shares || user->last_share.tv_sec || user->remote_workers ||
+	    user->failed_authtime)
+		return;
+	HASH_DEL(sdata->user_instances, user);
+	user->buried = true;
+	user->buried_at = time(NULL);
+	user->dead_next = sdata->dead_users;
+	sdata->dead_users = user;
+}
+
+/* Free buried users and workers once nothing can still have them */
+static void free_buried_records(sdata_t *sdata)
+{
+	user_instance_t *user, **upp;
+	worker_instance_t *worker, **wpp;
+	time_t now = time(NULL);
+
+	ck_wlock(&sdata->instance_lock);
+	for (wpp = &sdata->dead_workers; (worker = *wpp); ) {
+		if (now - worker->buried_at < RECORD_BURY_SECS) {
+			wpp = &worker->dead_next;
+			continue;
+		}
+		*wpp = worker->dead_next;
+		free(worker->workername);
+		free(worker);
+	}
+	for (upp = &sdata->dead_users; (user = *upp); ) {
+		struct userwb *userwb, *tmp;
+
+		if (now - user->buried_at < RECORD_BURY_SECS) {
+			upp = &user->dead_next;
+			continue;
+		}
+		*upp = user->dead_next;
+		HASH_ITER(hh, user->userwbs, userwb, tmp) {
+			HASH_DEL(user->userwbs, userwb);
+			free(userwb->coinb2bin);
+			free(userwb->coinb2);
+			free(userwb);
+		}
+		free(user->secondaryuserid);
+		free(user);
+	}
+	ck_wunlock(&sdata->instance_lock);
+}
+
 /* Removes a client instance we know is on the stratum_instances list and from
  * the user client list if it's been placed on it */
 static void __del_client(sdata_t *sdata, stratum_instance_t *client)
@@ -2807,6 +2899,10 @@ static void __del_client(sdata_t *sdata, stratum_instance_t *client)
 	if (user) {
 		DL_DELETE2(user->clients, client, user_prev, user_next );
 		__dec_worker(sdata, user, client->worker_instance);
+		if (!client->remote) {
+			__bury_worker(sdata, user, client->worker_instance);
+			__bury_user(sdata, user);
+		}
 	}
 }
 
@@ -6302,20 +6398,17 @@ static worker_instance_t *__create_worker(user_instance_t *user, const char *wor
 	worker->workername = strdup(workername);
 	worker->user_instance = user;
 	DL_APPEND(user->worker_instances, worker);
+	HASH_ADD_KEYPTR(hh, user->worker_hash, worker->workername, strlen(worker->workername),
+			worker);
 	worker->start_time = time(NULL);
 	return worker;
 }
 
 static worker_instance_t *__get_worker(user_instance_t *user, const char *workername)
 {
-	worker_instance_t *worker = NULL, *tmp;
+	worker_instance_t *worker;
 
-	DL_FOREACH(user->worker_instances, tmp) {
-		if (!safecmp(workername, tmp->workername)) {
-			worker = tmp;
-			break;
-		}
-	}
+	HASH_FIND_STR(user->worker_hash, workername, worker);
 	return worker;
 }
 
@@ -6425,6 +6518,7 @@ static user_instance_t *generate_user(stratum_instance_t *client,
 		checked = true;
 	}
 
+retry:
 	/* Limited: this is reached directly from mining.authorize. */
 	user = __get_create_user(sdata, username, &new_user, true);
 	if (unlikely(!user)) {
@@ -6436,6 +6530,11 @@ static user_instance_t *generate_user(stratum_instance_t *client,
 	/* Create one worker instance for combined data from workers of the
 	 * same name */
 	ck_wlock(&sdata->instance_lock);
+	/* Buried as its last other client went since being found */
+	if (unlikely(user->buried || worker->buried)) {
+		ck_wunlock(&sdata->instance_lock);
+		goto retry;
+	}
 	client->user_instance = user;
 	client->worker_instance = worker;
 	DL_APPEND2(user->clients, client, user_prev, user_next);
@@ -10530,6 +10629,8 @@ static void *statsupdate(void __maybe_unused *arg)
 			}
 		}
 
+		/* Before walking users, so none it walks is freed meanwhile */
+		free_buried_records(sdata);
 		user = NULL;
 
 		while ((user = next_user(sdata, user)) != NULL) {
