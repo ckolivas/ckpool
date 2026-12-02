@@ -1360,8 +1360,11 @@ static uint8_t *handle_setup(struct sv2_client *c, const uint8_t *payload,
 		}
 	}
 
+	/* Read by other threads under sv2_lock */
+	mutex_lock(&sv2_lock);
 	c->setup_ok = true;
 	c->flags = sc.flags;
+	mutex_unlock(&sv2_lock);
 	memset(&ok, 0, sizeof(ok));
 	ok.used_version = 2;
 	/* §5.3.1: NewMiningJob always permits rolling the BIP323 bits unless

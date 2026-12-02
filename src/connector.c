@@ -2210,7 +2210,9 @@ static void passthrough_client(cdata_t *cdata, client_instance_t *client)
 	yyjson_mut_doc *doc;
 
 	LOGINFO("Connector adding passthrough client %"PRId64, client->id);
+	ck_wlock(&cdata->lock);
 	client->passthrough = true;
+	ck_wunlock(&cdata->lock);
 #ifdef HAVE_SV2
 	/* Tell new passthroughs we run the SV2 mining logic for their SV2
 	 * clients. Older passthroughs ignore the extra key. */

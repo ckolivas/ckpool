@@ -597,9 +597,12 @@ void sv2_jd_note_client(int64_t client_id, const char *address, int server)
 
 	if (!c)
 		return;
+	/* Read by other threads under jd_lock */
+	mutex_lock(&jd_lock);
 	if (address)
 		snprintf(c->address, sizeof(c->address), "%s", address);
 	c->server = server;
+	mutex_unlock(&jd_lock);
 	client_put(c);
 }
 
