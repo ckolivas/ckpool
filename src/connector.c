@@ -997,7 +997,8 @@ static bool parse_client_msg_sv2(cdata_t *cdata, client_instance_t *client)
 		dealloc(frame_lens);
 		return false;
 	}
-	if (sv2_conn_ready(client->sv2c)) {
+	/* Only set by this thread, and never cleared */
+	if (unlikely(!client->sv2_noise_done) && sv2_conn_ready(client->sv2c)) {
 		ck_wlock(&cdata->lock);
 		client->sv2_noise_done = true;
 		ck_wunlock(&cdata->lock);
@@ -1089,6 +1090,12 @@ static void sv2_note_outbound_progress(cdata_t *cdata, client_instance_t *client
 	if (plainlen < SV2_FRAME_HEADER_LEN)
 		return;
 	mt = plain[2];
+	/* Most frames are none of these, so need no lock */
+	if (mt != SV2_MSG_SETUP_CONNECTION_SUCCESS &&
+	    mt != SV2_MSG_OPEN_STANDARD_MINING_CHANNEL_SUCCESS &&
+	    mt != SV2_MSG_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS &&
+	    mt != SV2_MSG_ALLOCATE_MINING_JOB_TOKEN_SUCCESS)
+		return;
 	ck_wlock(&cdata->lock);
 	if (mt == SV2_MSG_SETUP_CONNECTION_SUCCESS) {
 		if (!client->sv2_setup_time)
@@ -1101,14 +1108,16 @@ static void sv2_note_outbound_progress(cdata_t *cdata, client_instance_t *client
 }
 
 /* Queue a plaintext SV2 frame for the owning sender shard. Encryption of the
- * outbound Noise CipherState happens only on that shard thread. */
-static void send_client_bin(cdata_t *cdata, client_instance_t *client,
-			    uint8_t *plain, int plainlen)
+ * outbound Noise CipherState happens only on that shard thread. The queued
+ * send takes over a reference to client that the caller holds. */
+static void send_client_bin_ref(cdata_t *cdata, client_instance_t *client,
+				uint8_t *plain, int plainlen)
 {
 	sender_send_t *ss;
 
 	if (!client->sv2 || !client->sv2c || plainlen < 1) {
 		dealloc(plain);
+		dec_instance_ref(cdata, client);
 		return;
 	}
 	sv2_note_outbound_progress(cdata, client, plain, plainlen);
@@ -1117,8 +1126,19 @@ static void send_client_bin(cdata_t *cdata, client_instance_t *client,
 	ss->buf = (char *)plain;
 	ss->len = plainlen;
 	ss->sv2_encrypt = true;
-	inc_instance_ref(cdata, client);
 	queue_sender_send(cdata, client, ss);
+}
+
+/* As above, taking a reference of its own for the queued send */
+static void send_client_bin(cdata_t *cdata, client_instance_t *client,
+			    uint8_t *plain, int plainlen)
+{
+	if (!client->sv2 || !client->sv2c || plainlen < 1) {
+		dealloc(plain);
+		return;
+	}
+	inc_instance_ref(cdata, client);
+	send_client_bin_ref(cdata, client, plain, plainlen);
 }
 
 void connector_sv2_send_plain(int64_t client_id, uint8_t *plain, size_t plainlen)
@@ -1142,9 +1162,9 @@ void connector_sv2_send_plain(int64_t client_id, uint8_t *plain, size_t plainlen
 		dealloc(plain);
 		return;
 	}
-	/* Queue only; shard thread encrypts (single-writer CipherState). */
-	send_client_bin(cdata, client, plain, (int)plainlen);
-	dec_instance_ref(cdata, client);
+	/* Queue only; shard thread encrypts (single-writer CipherState). The
+	 * send keeps the reference just taken rather than taking another. */
+	send_client_bin_ref(cdata, client, plain, (int)plainlen);
 }
 #endif /* HAVE_SV2 */
 
@@ -1279,10 +1299,14 @@ reparse:
 		yyjson_mut_obj_add_sint(doc, root, "server", client->server);
 
 		/* This peer has delivered a complete, parseable message so it
-		 * is speaking the protocol and is no longer reapable as idle. */
-		ck_wlock(&cdata->lock);
-		client->got_msg = true;
-		ck_wunlock(&cdata->lock);
+		 * is speaking the protocol and is no longer reapable as idle.
+		 * Only this thread sets it, and it's never cleared, so only
+		 * lock to set it the first time. */
+		if (unlikely(!client->got_msg)) {
+			ck_wlock(&cdata->lock);
+			client->got_msg = true;
+			ck_wunlock(&cdata->lock);
+		}
 
 		/* Do not send messages of clients we've already dropped. We
 		 * do this unlocked as the occasional false negative can be
@@ -1820,7 +1844,8 @@ static void queue_sender_send(cdata_t *cdata, client_instance_t *client,
 			      sender_send_t *sender_send)
 {
 	csender_t *cs = &cdata->csenders[(uint64_t)client->id % cdata->nsenders];
-	int64_t queued;
+	int64_t queued, id = client->id;
+	bool over;
 
 	sender_send->qlen = sender_send->len;
 
@@ -1830,18 +1855,22 @@ static void queue_sender_send(cdata_t *cdata, client_instance_t *client,
 	queued = client->queued_bytes;
 	DL_APPEND(cs->sends, sender_send);
 	pthread_cond_signal(&cs->cond);
-	mutex_unlock(&cs->lock);
-
 	/* A client that reads just enough to keep resetting the blocked
 	 * timeout can otherwise accumulate queued messages without bound, so
-	 * cap the queue independently of blocked_time. Drop outside the send
-	 * lock as invalidate_client takes the instance lock. */
-	if (unlikely(queued > client_sendqueue_limit(client) && !client->invalid)) {
+	 * cap the queue independently of blocked_time. Checked while holding
+	 * the send lock, as the queued send may hold the only reference to the
+	 * client, which the sender can't release until it takes the lock. */
+	over = queued > client_sendqueue_limit(client) && !client->invalid;
+	if (unlikely(over))
 		LOGNOTICE("Client id %"PRId64" fd %d %s exceeded send queue limit with %"PRId64
-			  " bytes queued, disconnecting", client->id, client->fd,
+			  " bytes queued, disconnecting", id, client->fd,
 			  client->address_name, queued);
-		drop_client_by_id(cdata, client->id);
-	}
+	mutex_unlock(&cs->lock);
+
+	/* Drop outside the send lock as invalidate_client takes the instance
+	 * lock, and by id as the client may be gone by now */
+	if (unlikely(over))
+		drop_client_by_id(cdata, id);
 }
 
 static int add_redirect(cdata_t *cdata, client_instance_t *client)
