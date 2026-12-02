@@ -37,6 +37,8 @@ static void *queued_share;
 static double accounted_diff;
 static uint64_t acknowledged_diff;
 static bool custom_test;
+static unsigned int token_pins, token_unpins;
+static bool sv2_lock_held(void);
 static unsigned int custom_successes;
 
 static void require(bool condition, const char *message)
@@ -284,6 +286,7 @@ static void check_job_targets(bool extended)
 {
 	struct sv2_channel *ch;
 	struct sv2_submit_shares_extended sub = {0};
+	struct sv2_custom_job *dead = NULL;
 	uint8_t payload[128];
 	size_t len;
 
@@ -293,11 +296,11 @@ static void check_job_targets(bool extended)
 	ch = channel_find_ref(1, SV2_FIRST_CHANNEL_ID);
 	sv2_strat_set_instance_diff(ch->instance_id, 100);
 	mutex_lock(&sv2_lock);
-	channel_note_job_locked(ch, 1, 1000, false, NULL, 0x20000000, false);
+	channel_note_job_locked(ch, 1, 1000, false, NULL, 0x20000000, false, &dead);
 	mutex_unlock(&sv2_lock);
 	sv2_strat_set_instance_diff(ch->instance_id, 400);
 	mutex_lock(&sv2_lock);
-	channel_note_job_locked(ch, 2, 1001, false, NULL, 0x20000000, false);
+	channel_note_job_locked(ch, 2, 1001, false, NULL, 0x20000000, false, &dead);
 	mutex_unlock(&sv2_lock);
 
 	sub.base.channel_id = ch->channel_id;
@@ -425,8 +428,52 @@ static void check_custom_validation(void)
 	req.coinbase_prefix[1] ^= 1;
 	req.coinbase_prefix_len = 89;
 	check_custom_request(&req, false);
+	req.coinbase_prefix_len = ser_number(req.coinbase_prefix, 700000);
+
+	/* Filling the job ring replaces every custom job, releasing each after
+	 * unlocking */
+	{
+		unsigned int unpins = token_unpins;
+
+		for (i = 0; i < SV2_JOB_RING; i++)
+			check_custom_request(&req, true);
+		require(token_unpins > unpins, "replaced custom jobs released");
+	}
+
+	/* A share on a custom job pins the token for itself, released when the
+	 * share is done. Neither happens under sv2_lock. */
+	{
+		struct sv2_submit_shares_extended sub = {0};
+		struct sv2_share_job *job;
+		uint8_t payload[128];
+		unsigned int pins = token_pins, unpins = token_unpins;
+		size_t len;
+
+		sub.base.channel_id = ch->channel_id;
+		sub.base.sequence_number = 9;
+		sub.base.job_id = ch->active_job_id;
+		sub.base.version = req.version;
+		sub.extranonce_len = ch->extranonce_size;
+		require(sv2_encode_submit_shares_extended(payload, sizeof(payload), &len, &sub),
+			"encode custom share");
+		send_request(SV2_MSG_SUBMIT_SHARES_EXTENDED, payload, len, false);
+		job = queued_share;
+		require(job && job->is_custom && job->custom && job->custom->token_pinned &&
+			token_pins == pins + 1, "custom share pins its own token");
+		free_share_job(queued_share);
+		queued_share = NULL;
+		require(token_unpins == unpins + 1, "and unpins it when done");
+	}
+	/* A new tip clears custom jobs, releasing them after unlocking */
+	require(ch->custom && token_pins > token_unpins, "custom jobs still held");
+	sv2_strat_on_work_update(true);
+	require(!ch->custom, "tip change clears custom jobs");
+	/* Dropping a channel releases its custom jobs once it's freed */
+	check_custom_request(&req, true);
+	require(ch->custom && token_pins > token_unpins, "new custom job held");
 	channel_put(ch);
 	sv2_strat_drop_all();
+	require(token_pins == token_unpins, "every pinned token unpinned");
 	custom_test = false;
 }
 
@@ -1210,6 +1257,7 @@ int sv2_jd_client_count(void)
 
 void sv2_jd_on_tip_change(void)
 {
+	require(!sv2_lock_held(), "tip change without sv2_lock");
 	tip_changes++;
 }
 
@@ -1253,11 +1301,26 @@ bool sv2_jd_custom_matches(const struct sv2_set_custom_mining_job __maybe_unused
 	return custom_test;
 }
 
+/* jd_lock is taken in these, so sv2_lock must never be held calling them */
+static bool sv2_lock_held(void)
+{
+	ensure_lock();
+	if (pthread_mutex_trylock(&sv2_lock.mutex))
+		return true;
+	pthread_mutex_unlock(&sv2_lock.mutex);
+	return false;
+}
+
 bool sv2_jd_pin_token(const uint8_t __maybe_unused *token, uint8_t __maybe_unused len)
 {
+	require(!sv2_lock_held(), "token pinned without sv2_lock");
+	if (custom_test)
+		token_pins++;
 	return custom_test;
 }
 
 void sv2_jd_unpin_token(const uint8_t __maybe_unused *token, uint8_t __maybe_unused len)
 {
+	require(!sv2_lock_held(), "token unpinned without sv2_lock");
+	token_unpins++;
 }

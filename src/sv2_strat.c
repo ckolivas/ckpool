@@ -91,7 +91,11 @@ enum sv2_work_src {
 
 /* Snapshot of an accepted custom job for share reconstruction */
 struct sv2_custom_job {
-	unsigned int refs; /* group slots share immutable material under sv2_lock */
+	/* Group slots share this immutable material. Changed atomically so the
+	 * last reference can be dropped without sv2_lock, as freeing unpins the
+	 * token, which takes jd_lock. */
+	unsigned int refs;
+	struct sv2_custom_job *dead_next;	/* Freed after unlocking */
 	bool token_pinned;
 	uint32_t job_id;
 	uint32_t version;
@@ -229,7 +233,7 @@ static void ensure_lock(void)
 static void flush_success_batch(struct sv2_channel *ch);
 static void note_share_success(struct sv2_channel *ch, uint32_t sequence_number,
 			       uint64_t share_diff);
-static void channel_clear_custom_locked(struct sv2_channel *ch);
+static void channel_release_custom(struct sv2_channel *ch);
 
 static void chan_key_init(struct sv2_chan_key *k, int64_t client_id,
 			  uint32_t channel_id)
@@ -256,7 +260,6 @@ static struct sv2_channel *channel_unref_locked(struct sv2_channel *ch)
 		return NULL;
 	if (--ch->refs > 0)
 		return NULL;
-	channel_clear_custom_locked(ch);
 	return ch;
 }
 
@@ -266,6 +269,8 @@ static void channel_finish_free(struct sv2_channel *ch)
 	if (!ch)
 		return;
 	flush_success_batch(ch);
+	/* Nothing else can reach it now, so its jobs can go without sv2_lock */
+	channel_release_custom(ch);
 	mutex_destroy(&ch->publish_lock);
 	dealloc(ch);
 }
@@ -300,22 +305,51 @@ static void channel_put(struct sv2_channel *ch)
 		channel_finish_free(dead);
 }
 
-static void free_custom_job(struct sv2_custom_job *cj)
+static void destroy_custom_job(struct sv2_custom_job *cj)
 {
-	if (!cj || --cj->refs)
-		return;
 	if (cj->token_pinned)
 		sv2_jd_unpin_token(cj->token, cj->token_len);
 	dealloc(cj->coinbase_tx_outputs);
 	dealloc(cj);
 }
 
+/* Drop a reference. Never call with sv2_lock held, as the last one unpins the
+ * token under jd_lock: use custom_job_drop_locked() instead. */
+static void free_custom_job(struct sv2_custom_job *cj)
+{
+	if (cj && !__atomic_sub_fetch(&cj->refs, 1, __ATOMIC_ACQ_REL))
+		destroy_custom_job(cj);
+}
+
+/* Caller holds sv2_lock. Drop a reference, and if it was the last, add the job
+ * to *dead for free_dead_custom_jobs() to free once sv2_lock is released. */
+static void custom_job_drop_locked(struct sv2_custom_job *cj, struct sv2_custom_job **dead)
+{
+	if (cj && !__atomic_sub_fetch(&cj->refs, 1, __ATOMIC_ACQ_REL)) {
+		cj->dead_next = *dead;
+		*dead = cj;
+	}
+}
+
+/* Call without sv2_lock, after collecting jobs with custom_job_drop_locked() */
+static void free_dead_custom_jobs(struct sv2_custom_job *dead)
+{
+	struct sv2_custom_job *next;
+
+	for (; dead; dead = next) {
+		next = dead->dead_next;
+		destroy_custom_job(dead);
+	}
+}
+
 /* Record job_id → workbase_id (call with sv2_lock held).
- * For custom jobs, takes ownership of custom_job (may be NULL for pool jobs). */
+ * For custom jobs, takes ownership of custom_job (may be NULL for pool jobs).
+ * Any custom job it releases is added to *dead. */
 static void channel_note_job_locked(struct sv2_channel *ch, uint32_t job_id,
 				    int64_t workbase_id, bool custom,
 				    struct sv2_custom_job *custom_job,
-				    uint32_t version, bool version_rolling)
+				    uint32_t version, bool version_rolling,
+				    struct sv2_custom_job **dead)
 {
 	struct sv2_job_slot *slot;
 
@@ -326,7 +360,7 @@ static void channel_note_job_locked(struct sv2_channel *ch, uint32_t job_id,
 	if (slot->custom_job) {
 		if (ch->custom == slot->custom_job)
 			ch->custom = NULL;
-		free_custom_job(slot->custom_job);
+		custom_job_drop_locked(slot->custom_job, dead);
 		slot->custom_job = NULL;
 	}
 	slot->job_id = job_id;
@@ -340,7 +374,7 @@ static void channel_note_job_locked(struct sv2_channel *ch, uint32_t job_id,
 	if (custom && custom_job)
 		ch->custom = custom_job;
 	if (!custom)
-		free_custom_job(custom_job);
+		custom_job_drop_locked(custom_job, dead);
 	ch->job_ring_pos = (ch->job_ring_pos + 1) % SV2_JOB_RING;
 }
 
@@ -392,8 +426,10 @@ static bool sv2_submit_version_ok(uint32_t submitted, uint32_t job_version,
 	return ((submitted ^ job_version) & ~SV2_BIP323_VERSION_MASK) == 0;
 }
 
-/* Drop all custom jobs (tip change). Pool-template slots stay. */
-static void channel_clear_custom_locked(struct sv2_channel *ch)
+/* Drop all custom jobs (tip change), adding any released to *dead.
+ * Pool-template slots stay. */
+static void channel_clear_custom_locked(struct sv2_channel *ch,
+					struct sv2_custom_job **dead)
 {
 	int i;
 
@@ -401,11 +437,24 @@ static void channel_clear_custom_locked(struct sv2_channel *ch)
 	ch->work_src = SV2_WORK_POOL;
 	for (i = 0; i < SV2_JOB_RING; i++) {
 		if (ch->jobs[i].custom_job) {
-			free_custom_job(ch->jobs[i].custom_job);
+			custom_job_drop_locked(ch->jobs[i].custom_job, dead);
 			ch->jobs[i].custom_job = NULL;
 		}
 		if (ch->jobs[i].used && ch->jobs[i].custom)
 			ch->jobs[i].used = false;
+	}
+}
+
+/* Release the custom jobs of a channel nothing else can reach, without
+ * sv2_lock. */
+static void channel_release_custom(struct sv2_channel *ch)
+{
+	int i;
+
+	ch->custom = NULL;
+	for (i = 0; i < SV2_JOB_RING; i++) {
+		free_custom_job(ch->jobs[i].custom_job);
+		ch->jobs[i].custom_job = NULL;
 	}
 }
 
@@ -989,6 +1038,7 @@ static void push_pool_job_standard(struct sv2_channel *ch, const int64_t instanc
 {
 	struct sv2_new_mining_job job;
 	struct sv2_set_new_prev_hash ph;
+	struct sv2_custom_job *dead = NULL;
 	uint8_t pbuf[256];
 	size_t plen = 0;
 	uint32_t job_id, version, ntime, nbits;
@@ -1009,8 +1059,9 @@ static void push_pool_job_standard(struct sv2_channel *ch, const int64_t instanc
 		job_id = ++ch->job_seq;
 	/* NewMiningJob: BIP320 bits may be rolled (mask is pool policy). */
 	channel_note_job_locked(ch, job_id, wb_id, false, NULL, version,
-				ckpool.version_mask != 0);
+				ckpool.version_mask != 0, &dead);
 	mutex_unlock(&sv2_lock);
+	free_dead_custom_jobs(dead);
 
 	job.channel_id = ch->channel_id;
 	job.job_id = job_id;
@@ -1043,6 +1094,7 @@ static void push_pool_job_extended(struct sv2_channel *ch, const int64_t instanc
 	struct sv2_work_snap snap;
 	struct sv2_new_extended_mining_job ej;
 	struct sv2_set_new_prev_hash ph;
+	struct sv2_custom_job *dead = NULL;
 	uint8_t *pbuf = NULL;
 	size_t plen = 0, bufsz;
 	uint32_t job_id;
@@ -1063,8 +1115,9 @@ static void push_pool_job_extended(struct sv2_channel *ch, const int64_t instanc
 	if (!job_id)
 		job_id = ++ch->job_seq;
 	channel_note_job_locked(ch, job_id, snap.wb_id, false, NULL,
-				snap.version, rolling);
+				snap.version, rolling, &dead);
 	mutex_unlock(&sv2_lock);
+	free_dead_custom_jobs(dead);
 
 	memset(&ej, 0, sizeof(ej));
 	ej.channel_id = ch->channel_id;
@@ -1859,7 +1912,7 @@ static uint8_t *handle_set_custom_mining_job(struct sv2_client *c, const uint8_t
 	struct sv2_set_custom_mining_job_error err;
 	struct sv2_channel *ch, *members[SV2_MAX_CHANNELS_CLIENT];
 	unsigned int nmembers = 0, n;
-	struct sv2_custom_job *cj = NULL;
+	struct sv2_custom_job *cj = NULL, *dead = NULL;
 	uint8_t pbuf[128];
 	size_t plen = 0;
 	uint32_t job_id = 0;
@@ -2029,10 +2082,11 @@ static uint8_t *handle_set_custom_mining_job(struct sv2_client *c, const uint8_t
 		ch->job_seq = job_id;
 		ch->work_src = SV2_WORK_CUSTOM;
 		channel_note_job_locked(ch, job_id, wb_id, true, cj, cj->version,
-					ckpool.version_mask != 0);
+					ckpool.version_mask != 0, &dead);
 	}
 	cj = NULL; /* the group slots own the shared material and its token pin */
 	mutex_unlock(&sv2_lock);
+	free_dead_custom_jobs(dead);
 
 	memset(&ok, 0, sizeof(ok));
 	ok.channel_id = err_ch;
@@ -2207,7 +2261,8 @@ static uint8_t *handle_submit_extended(struct sv2_client *c, const uint8_t *payl
 			cj_copy = ckzalloc(sizeof(*cj_copy));
 			*cj_copy = *cj_slot;
 			cj_copy->refs = 1;
-			cj_copy->token_pinned = sv2_jd_pin_token(cj_copy->token, cj_copy->token_len);
+			/* Pinned after unlocking, as that takes jd_lock */
+			cj_copy->token_pinned = false;
 			if (cj_slot->coinbase_tx_outputs_len) {
 				cj_copy->coinbase_tx_outputs =
 					ckalloc(cj_slot->coinbase_tx_outputs_len);
@@ -2243,6 +2298,9 @@ static uint8_t *handle_submit_extended(struct sv2_client *c, const uint8_t *payl
 	if (!reserved)
 		return submit_error_reply(sub.base.channel_id, sub.base.sequence_number,
 					  "too-many-submissions", replylen);
+	/* The job's slot may have been replaced since, so this can fail */
+	if (cj_copy)
+		cj_copy->token_pinned = sv2_jd_pin_token(cj_copy->token, cj_copy->token_len);
 	if (is_custom && (!cj_copy || !cj_copy->token_pinned)) {
 		free_custom_job(cj_copy);
 		release_share(c, charge);
@@ -2328,6 +2386,7 @@ double sv2_strat_set_instance_diff(int64_t instance_id, double diff)
 
 void sv2_strat_clear_instance(int64_t instance_id)
 {
+	struct sv2_custom_job *dead = NULL;
 	struct sv2_channel *ch;
 
 	if (instance_id < 1)
@@ -2340,9 +2399,10 @@ void sv2_strat_clear_instance(int64_t instance_id)
 			instance_id, ch->channel_id, ch->client_id);
 		HASH_DELETE(inst_hh, sv2_instances, ch);
 		ch->instance_id = 0;
-		channel_clear_custom_locked(ch);
+		channel_clear_custom_locked(ch, &dead);
 	}
 	mutex_unlock(&sv2_lock);
+	free_dead_custom_jobs(dead);
 }
 
 /*
@@ -2717,6 +2777,7 @@ void sv2_strat_on_work_update(bool clean)
 {
 	struct sv2_channel *ch, *tmp;
 	struct sv2_channel **list = NULL;
+	struct sv2_custom_job *dead = NULL;
 	int64_t *iids = NULL;
 	struct sv2_client *cl;
 	int n = 0, i;
@@ -2757,7 +2818,7 @@ void sv2_strat_on_work_update(bool clean)
 			work_selection = true;
 
 		if (tip_changed)
-			channel_clear_custom_locked(ch);
+			channel_clear_custom_locked(ch, &dead);
 
 		/*
 		 * Work-selection / JD clients own templates via SetCustomMiningJob,
@@ -2782,6 +2843,7 @@ void sv2_strat_on_work_update(bool clean)
 		list[n++] = ch;
 	}
 	mutex_unlock(&sv2_lock);
+	free_dead_custom_jobs(dead);
 
 	/*
 	 * Future job + SetNewPrevHash only on a real tip change. SNPH
