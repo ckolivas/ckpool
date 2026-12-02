@@ -351,6 +351,55 @@ static void check_metadata_pressure(void)
 	assert(!jd_tokens && !jd_token_count && !jd_token_snapshot_bytes && !jd_client_tokens);
 }
 
+/* A segwit coinbase paying script, with nitems witness items of 32 bytes */
+static size_t witness_coinbase(uint8_t *tx, const uint8_t *script, uint8_t len, int nitems)
+{
+	uint8_t *p = tx;
+	int i;
+
+	memset(p, 0, 4);
+	p += 4;
+	*p++ = 0x00;
+	*p++ = 0x01;
+	*p++ = 1;
+	memset(p, 0xff, 36);
+	p += 36;
+	*p++ = 1;
+	*p++ = 0x51;
+	memset(p, 0xff, 4);
+	p += 4;
+	*p++ = 1;
+	memset(p, 0, 8);
+	p[4] = 1;
+	p += 8;
+	*p++ = len;
+	memcpy(p, script, len);
+	p += len;
+	*p++ = nitems;
+	for (i = 0; i < nitems; i++) {
+		*p++ = 32;
+		memset(p, 0, 32);
+		p += 32;
+	}
+	memset(p, 0, 4);
+	p += 4;
+	return p - tx;
+}
+
+/* As a node would read it: the witness flag with no witness is invalid */
+static void check_coinbase_witness(void)
+{
+	const uint8_t script[] = { 0x51 };
+	uint8_t tx[256];
+	bool parse_ok;
+	size_t len;
+
+	len = witness_coinbase(tx, script, sizeof(script), 1);
+	assert(coinbase_tx_funds_payout(tx, len, script, sizeof(script), &parse_ok) && parse_ok);
+	len = witness_coinbase(tx, script, sizeof(script), 0);
+	assert(!coinbase_tx_funds_payout(tx, len, script, sizeof(script), &parse_ok) && !parse_ok);
+}
+
 /* A client gone while its redeclare is checked without jd_lock gets no new
  * token, as nothing would ever free it */
 static void check_orphaned_redeclare(void)
@@ -863,6 +912,7 @@ int main(void)
 	check_pinned_snapshot();
 	check_metadata_pressure();
 	check_orphaned_redeclare();
+	check_coinbase_witness();
 	check_payout_extranonce();
 	check_output_overflow();
 	check_needs_commit();

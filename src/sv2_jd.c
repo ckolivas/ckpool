@@ -2418,7 +2418,8 @@ static bool coinbase_tx_funds_payout(const uint8_t *tx, size_t len,
 	if (witness) {
 		uint64_t nitems;
 
-		if (!sv2_read_compact_size(&p, end, &nitems) || nitems > 100000)
+		/* The flag with no witness is invalid, as tx_walk() has it */
+		if (!sv2_read_compact_size(&p, end, &nitems) || !nitems || nitems > 100000)
 			return false;
 		for (i = 0; i < nitems; i++) {
 			if (!sv2_read_compact_size(&p, end, &n) || !sv2_have_bytes(p, end, n))
