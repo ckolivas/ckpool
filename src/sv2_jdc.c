@@ -144,9 +144,14 @@ struct jdc_material {
 };
 
 /* A declare awaiting Success / Error / ProvideMissingTransactions. */
+/* ProvideMissingTransactions answered for one declare, as many as a JDS
+ * needs, but not so many it can have us send its transactions over and over */
+#define SV2_JDC_MAX_PROVIDED	3
+
 struct jdc_pending {
 	bool live;
 	uint32_t request_id;
+	int provided;			/* ProvideMissingTransactions answered */
 	time_t sent;
 	struct jdc_material m;
 };
@@ -173,6 +178,10 @@ static struct {
 	bool have_token;
 	struct jdc_token token;
 	time_t token_asked;
+	/* The last AllocateMiningJobToken, and whether it's unanswered, so only
+	 * its answer installs a token and builds a template */
+	uint32_t token_request_id;
+	bool token_waiting;
 	struct jdc_pending pending;
 	/*
 	 * Declare bookkeeping, all under jdc_lock.
@@ -416,6 +425,11 @@ static bool template_take_coinbase(struct sv2_jdc_template *t, const mining_coin
 	t->cb_version = cb->version;
 	t->cb_sequence = cb->sequence;
 	t->cb_locktime = cb->lock_time;
+	/* Spent as a uint64_t, so never negative */
+	if (cb->block_reward_remaining < 0) {
+		LOGWARNING("JDC template reward %"PRId64" is negative", cb->block_reward_remaining);
+		return false;
+	}
 	t->reward = cb->block_reward_remaining;
 	memcpy(t->script_sig_prefix, cb->script_sig_prefix, cb->script_sig_prefix_len);
 	t->script_sig_prefix_len = (uint8_t)cb->script_sig_prefix_len;
@@ -942,6 +956,7 @@ static void sess_disconnect(void)
 	sess.generation++;
 	sess.ready = false;
 	sess.have_token = false;
+	sess.token_waiting = false;
 	sess.pending.live = false;
 	/* A reconnected JDS has no record of anything we declared, so every
 	 * template — including one it previously accepted — is declarable again. */
@@ -1082,6 +1097,8 @@ static void sess_allocate_token(void)
 	mutex_lock(&jdc_lock);
 	req.request_id = ++sess.next_request_id;
 	sess.token_asked = time(NULL);
+	sess.token_request_id = req.request_id;
+	sess.token_waiting = true;
 	mutex_unlock(&jdc_lock);
 
 	if (!sv2_encode_allocate_mining_job_token(buf, sizeof(buf), &plen, &req) ||
@@ -1101,7 +1118,9 @@ static void sess_allocate_token(void)
  */
 static bool sess_declare(struct sv2_jdc_template *t)
 {
-	uint8_t obuf[SV2_MAX_B0_255 + SV2_JDC_MAX_OUTPUT + 16];
+	/* Every payout the token allows, with its first output's value and the
+	 * commitment output added */
+	uint8_t obuf[SV2_MAX_PAYOUT_BLOB + 9 + SV2_MAX_B0_255 + 16];
 	struct jdc_material m, drop;
 	struct sv2_jdc_channel chan;
 	struct sv2_declare_mining_job decl;
@@ -1180,6 +1199,7 @@ static bool sess_declare(struct sv2_jdc_template *t)
 	request_id = ++sess.next_request_id;
 	sess.pending.live = true;
 	sess.pending.request_id = request_id;
+	sess.pending.provided = 0;
 	sess.pending.sent = time(NULL);
 	if (sess.attempt_id != t->id) {
 		sess.attempt_id = t->id;
@@ -1414,7 +1434,9 @@ static void sess_provide_missing(const uint8_t *pay, uint32_t plen)
 	sess.provide_missing++;
 	mutex_lock(&jdc_lock);
 	if (sess.pending.live && sess.pending.m.t &&
-	    req.request_id == sess.pending.request_id) {
+	    req.request_id == sess.pending.request_id &&
+	    sess.pending.provided < SV2_JDC_MAX_PROVIDED) {
+		sess.pending.provided++;
 		t = sess.pending.m.t;
 		t->refcount++;
 	}
@@ -1787,6 +1809,15 @@ static void sess_handle_frame(const uint8_t *frame, size_t flen)
 			break;
 		}
 		mutex_lock(&jdc_lock);
+		/* A JDS sending tokens unasked would have us build template
+		 * after template */
+		if (!sess.token_waiting || ok.request_id != sess.token_request_id) {
+			mutex_unlock(&jdc_lock);
+			LOGNOTICE("JDC AllocateMiningJobToken.Success req=%u not asked for",
+				  ok.request_id);
+			break;
+		}
+		sess.token_waiting = false;
 		memset(&sess.token, 0, sizeof(sess.token));
 		sess.token.token_len = ok.mining_job_token_len;
 		memcpy(sess.token.token, ok.mining_job_token, ok.mining_job_token_len);

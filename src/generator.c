@@ -3840,7 +3840,7 @@ static void sv2_proxy_send_job(proxy_instance_t *proxi, struct sv2_proxy_job *jo
 static void sv2_proxy_custom_solve(int proxyid, int64_t notify_id, const char *nonce2,
 				   uint32_t version_mask, uint32_t ntime, uint32_t nonce)
 {
-	uint8_t coinbase[1024], merkle[64], root[32], header[80], hash[32];
+	uint8_t *coinbase = NULL, merkle[64], root[32], header[80], hash[32];
 	uint8_t prevbin[32], flip[32], en2[32], full_en[SV2_MAX_B0_32];
 	uint32_t nbits = 0, version = 0;
 	struct sv2_jdc_solution sol;
@@ -3870,7 +3870,9 @@ static void sv2_proxy_custom_solve(int proxyid, int64_t notify_id, const char *n
 	/* The whole coinbase hole as the pool and our own node see it: the
 	 * prefix this job was built with, its zero pad, then what was mined. */
 	full_len = (size_t)ni->sv2_en_prefix_len + ni->sv2_pad_len + en2len;
-	if (cblen > sizeof(coinbase) || c1 < 1 || full_len > sizeof(full_en)) {
+	/* As large as the payouts the token allows make it, so not on the
+	 * stack, and well short of what would lose the block */
+	if (cblen > 65536 || c1 < 1 || full_len > sizeof(full_en)) {
 		LOGWARNING("SV2 proxy %d custom coinbase %zu bytes unrebuildable",
 			   proxyid, cblen);
 		goto unlock;
@@ -3884,12 +3886,14 @@ static void sv2_proxy_custom_solve(int proxyid, int64_t notify_id, const char *n
 	version |= version_mask;
 	/* coinb1 already carries the channel prefix and pad, so the miner's
 	 * enonce1var ‖ enonce2 completes the hole. */
+	coinbase = ckalloc(cblen);
 	hex2bin(coinbase, ni->coinbase1, c1);
 	memcpy(coinbase + c1, en2, en2len);
 	hex2bin(coinbase + c1 + en2len, ni->coinbase2, c2);
 
 	/* Coinbase txid, then fold the branch: natural SHA256d order throughout. */
 	gen_hash(coinbase, root, (int)cblen);
+	dealloc(coinbase);
 	memcpy(merkle, root, 32);
 	for (i = 0; i < ni->merkles; i++) {
 		hex2bin(merkle + 32, &ni->merklehash[i][0], 32);
