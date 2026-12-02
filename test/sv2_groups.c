@@ -1231,6 +1231,31 @@ static void check_close_group(void)
 	sv2_strat_drop_all();
 }
 
+/* A passthrough's SV2 clients count against maxsubclients, however they
+ * would be created, and stop counting once dropped */
+static void check_passthrough_cap(void)
+{
+	const int64_t a = 7ll << 32, b = 8ll << 32;
+	struct sv2_parent *p;
+
+	ckpool.maxsubclients = 2;
+	require(sv2_strat_note_client(a | 1, "192.0.2.1", 0) &&
+		sv2_strat_note_client(a | 2, "192.0.2.1", 0), "two subclients");
+	require(sv2_strat_note_client(a | 2, "192.0.2.1", 0), "one already there is no more");
+	require(!sv2_strat_note_client(a | 3, "192.0.2.1", 0), "a third refused");
+	require(!client_get(a | 3, true) && HASH_COUNT(sv2_clients) == 2,
+		"nor created by a frame");
+	require(sv2_strat_note_client(b | 1, "192.0.2.1", 0) &&
+		sv2_strat_note_client(3, "192.0.2.1", 0), "other passthroughs and direct clients unaffected");
+	sv2_strat_drop_client(a | 1);
+	require(sv2_strat_note_client(a | 3, "192.0.2.1", 0), "room again after a drop");
+	HASH_FIND_I64(sv2_parents, &(int64_t){7}, p);
+	require(p && p->clients == 2, "counted");
+	sv2_strat_drop_all();
+	require(!sv2_parents, "nothing counted once all are dropped");
+	ckpool.maxsubclients = 0;
+}
+
 /* Spec 5.3.1: a pool with no version mask must say so, as standard jobs
  * otherwise always permit rolling. */
 static void check_fixed_version(void)
@@ -1310,6 +1335,7 @@ int main(void)
 	check_fixed_version();
 	check_repeat_setup();
 	check_close_group();
+	check_passthrough_cap();
 	puts("sv2_groups: all OK");
 	return 0;
 }

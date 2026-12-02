@@ -989,7 +989,13 @@ static void passthrough_sv2_recv(cdata_t *cdata, client_instance_t *client,
 		    (inet_pton(AF_INET, address, &a4) != 1 &&
 		     inet_pton(AF_INET6, address, &a6) != 1))
 			address = client->address_name;
-		sv2_strat_note_client(passthrough_id, address, client->server);
+		if (unlikely(!sv2_strat_note_client(passthrough_id, address, client->server))) {
+			LOGNOTICE("Passthrough %"PRId64" has maxsubclients SV2 clients, dropping client %"PRId64,
+				  client->id, (int64_t)(passthrough_id & 0xffffffffll));
+			dealloc(frame);
+			drop_passthrough_client(cdata, passthrough_id);
+			return;
+		}
 	}
 	rplain = sv2_strat_handle_frame(passthrough_id, frame, len, &rlen);
 	dealloc(frame);
@@ -1308,7 +1314,8 @@ reparse:
 			if (unlikely(!yyjson_mut_obj_get_int64(&subclient_id, root, "client_id") ||
 				     subclient_id < 0 || subclient_id > 0xffffffffll))
 				subclient_id = 0;
-			passthrough_id = (client->id << 32) | subclient_id;
+			passthrough_id = (int64_t)(((uint64_t)client->id << 32) |
+						   (uint64_t)subclient_id);
 #ifdef HAVE_SV2
 			if (!ckpool.proxy) {
 				const char *method;

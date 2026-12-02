@@ -203,6 +203,15 @@ struct sv2_channel {
 static unsigned int sv2_queued_shares;
 static size_t sv2_queued_share_bytes;
 static struct sv2_client *sv2_clients;
+
+/* How many clients each passthrough carries, as SV2 clients of passthroughs
+ * are counted against maxsubclients like their SV1 ones */
+struct sv2_parent {
+	UT_hash_handle hh;
+	int64_t parent_id;
+	unsigned int clients;
+};
+static struct sv2_parent *sv2_parents;
 static struct sv2_source *sv2_sources;
 /* Channels open and being opened, and opens waiting on bitcoind */
 static unsigned int sv2_channel_slots;
@@ -472,6 +481,42 @@ static void client_unref_locked(struct sv2_client *c)
  * Look up or create a client and take a ref for use outside sv2_lock.
  * Caller must client_put() when done.
  */
+/* Caller holds sv2_lock. Count a new client against its passthrough, if it
+ * has one, unless that already carries as many as it may. */
+static bool parent_add_locked(int64_t client_id)
+{
+	int64_t parent_id = client_id >> 32;
+	struct sv2_parent *p;
+
+	if (!parent_id)
+		return true;
+	HASH_FIND_I64(sv2_parents, &parent_id, p);
+	if (p && ckpool.maxsubclients && p->clients >= (unsigned int)ckpool.maxsubclients)
+		return false;
+	if (!p) {
+		p = ckzalloc(sizeof(*p));
+		p->parent_id = parent_id;
+		HASH_ADD_I64(sv2_parents, parent_id, p);
+	}
+	p->clients++;
+	return true;
+}
+
+/* Caller holds sv2_lock, and is unhashing client_id */
+static void parent_del_locked(int64_t client_id)
+{
+	int64_t parent_id = client_id >> 32;
+	struct sv2_parent *p;
+
+	if (!parent_id)
+		return;
+	HASH_FIND_I64(sv2_parents, &parent_id, p);
+	if (p && !--p->clients) {
+		HASH_DEL(sv2_parents, p);
+		dealloc(p);
+	}
+}
+
 static struct sv2_client *client_get(int64_t client_id, bool create)
 {
 	struct sv2_client *c;
@@ -479,7 +524,7 @@ static struct sv2_client *client_get(int64_t client_id, bool create)
 	ensure_lock();
 	mutex_lock(&sv2_lock);
 	HASH_FIND_I64(sv2_clients, &client_id, c);
-	if (!c && create) {
+	if (!c && create && parent_add_locked(client_id)) {
 		c = ckzalloc(sizeof(*c));
 		c->client_id = client_id;
 		c->next_channel_id = SV2_FIRST_CHANNEL_ID;
@@ -685,6 +730,7 @@ bool sv2_strat_drop_client(int64_t client_id)
 	}
 	/* Drop the table ref; handlers may still hold refs. */
 	HASH_DEL(sv2_clients, c);
+	parent_del_locked(client_id);
 	client_unref_locked(c);
 	mutex_unlock(&sv2_lock);
 	for (i = 0; i < nfree; i++)
@@ -747,6 +793,7 @@ void sv2_strat_drop_all(void)
 	}
 	HASH_ITER(hh, sv2_clients, c, ctmp) {
 		HASH_DEL(sv2_clients, c);
+		parent_del_locked(c->client_id);
 		client_unref_locked(c);
 	}
 	mutex_unlock(&sv2_lock);
@@ -2348,12 +2395,12 @@ static uint8_t *handle_submit_extended(struct sv2_client *c, const uint8_t *payl
 }
 
 /* Called from connector when client is first accepted — store address/server */
-void sv2_strat_note_client(int64_t client_id, const char *address, int server)
+bool sv2_strat_note_client(int64_t client_id, const char *address, int server)
 {
 	struct sv2_client *c = client_get(client_id, true);
 
 	if (!c)
-		return;
+		return false;
 	/* Set once, as opens being handled elsewhere may be using them */
 	mutex_lock(&sv2_lock);
 	if (address && !c->address[0]) {
@@ -2362,6 +2409,7 @@ void sv2_strat_note_client(int64_t client_id, const char *address, int server)
 	}
 	mutex_unlock(&sv2_lock);
 	client_put(c);
+	return true;
 }
 
 double sv2_strat_set_instance_diff(int64_t instance_id, double diff)

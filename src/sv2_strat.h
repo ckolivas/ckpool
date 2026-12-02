@@ -35,7 +35,7 @@ void sv2_strat_drop_all(void);
 void sv2_strat_on_work_update(bool clean);
 
 /* Record connector address/server for a new SV2 TCP client. */
-void sv2_strat_note_client(int64_t client_id, const char *address, int server);
+bool sv2_strat_note_client(int64_t client_id, const char *address, int server);
 
 /* Pool auto-vardiff / UpdateChannel: update channel target and send SetTarget
  * for the SV2 channel bound to this stratum instance_id. Returns the whole
