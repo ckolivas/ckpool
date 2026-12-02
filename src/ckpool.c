@@ -459,12 +459,23 @@ retry:
 	} else if (cmdmatch(buf, "restart")) {
 		LOGWARNING("Listener received restart message, attempting handover");
 		send_unix_msg(sockd, "restarting");
-		if (!fork()) {
-			if (!ckpool.handover) {
-				ckpool.initial_args[ckpool.args++] = strdup("-H");
-				ckpool.initial_args[ckpool.args] = NULL;
+		{
+			/* Built before forking, as only async signal safe calls
+			 * are safe in the child of a threaded process */
+			char **argv = ckalloc(sizeof(char *) * (ckpool.args + 2));
+			int n;
+
+			for (n = 0; n < ckpool.args; n++)
+				argv[n] = ckpool.initial_args[n];
+			if (!ckpool.handover)
+				argv[n++] = "-H";
+			argv[n] = NULL;
+			if (!fork()) {
+				execv(argv[0], argv);
+				/* Never carry on as a second pool */
+				_exit(127);
 			}
-			execv(ckpool.initial_args[0], (char *const *)ckpool.initial_args);
+			free(argv);
 		}
 	} else if (cmdmatch(buf, "stratifierstats")) {
 		LOGDEBUG("Listener received stratifierstats request");
