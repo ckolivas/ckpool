@@ -2870,6 +2870,7 @@ static void free_buried_records(sdata_t *sdata)
 		free(worker);
 	}
 	for (upp = &sdata->dead_users; (user = *upp); ) {
+		worker_instance_t *wtmp;
 		struct userwb *userwb, *tmp;
 
 		if (now - user->buried_at < RECORD_BURY_SECS) {
@@ -2877,6 +2878,15 @@ static void free_buried_records(sdata_t *sdata)
 			continue;
 		}
 		*upp = user->dead_next;
+		/* A lookup that found it before it was buried can still give
+		 * it a worker, which nothing else would free. One buried
+		 * itself is no longer on it. */
+		HASH_CLEAR(hh, user->worker_hash);
+		DL_FOREACH_SAFE(user->worker_instances, worker, wtmp) {
+			DL_DELETE(user->worker_instances, worker);
+			free(worker->workername);
+			free(worker);
+		}
 		HASH_ITER(hh, user->userwbs, userwb, tmp) {
 			HASH_DEL(user->userwbs, userwb);
 			free(userwb->coinb2bin);

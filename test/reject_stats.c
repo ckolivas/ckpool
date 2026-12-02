@@ -157,6 +157,22 @@ static void test_proxy_graveyard(void)
 	assert(!sd.graveyard);
 }
 
+/* A worker given to a user found before it was buried goes with it */
+static void test_buried_user_workers(void)
+{
+	user_instance_t *user = ckzalloc(sizeof(*user));
+	sdata_t sd = {0};
+
+	cklock_init(&sd.instance_lock);
+	__create_worker(user, "user.worker");
+	__create_worker(user, "user.other");
+	user->buried = true;
+	user->buried_at = time(NULL) - RECORD_BURY_SECS;
+	sd.dead_users = user;
+	free_buried_records(&sd);
+	assert(!sd.dead_users);
+}
+
 int main(void)
 {
 	int64_t pending = 0, total = 0;
@@ -200,6 +216,7 @@ int main(void)
 	total = 0;
 	assert(add_rejects(total, 42) == 42);
 	test_proxy_graveyard();
+	test_buried_user_workers();
 	puts("reject_stats: all OK");
 	return 0;
 }
