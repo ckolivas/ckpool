@@ -135,8 +135,9 @@ static const char *proxy_status[] = {
 struct proxy_instance {
 	UT_hash_handle hh; /* Proxy list */
 	UT_hash_handle sh; /* Subproxy list */
-	proxy_instance_t *next; /* For dead proxy list */
-	proxy_instance_t *prev; /* For dead proxy list */
+	proxy_instance_t *next; /* For dead and retiring proxy lists */
+	proxy_instance_t *prev; /* For dead and retiring proxy lists */
+	time_t retired;		/* When it went on the retiring list */
 
 	connsock_t cs;
 	bool passthrough;
@@ -235,6 +236,9 @@ struct generator_data {
 	mutex_t lock; /* Lock protecting linked lists */
 	proxy_instance_t *proxies; /* Hash list of all proxies */
 	proxy_instance_t *dead_proxies; /* Disabled proxies */
+	/* Disabled proxies other threads may still have, until they're
+	 * old enough to clear and put on dead_proxies to reuse */
+	proxy_instance_t *retiring_proxies;
 	int proxies_generated;
 	int subproxies_generated;
 
@@ -1520,6 +1524,8 @@ have_key:
 }
 #endif
 
+static void __clear_retired_proxies(gdata_t *gdata);
+
 /* Creates a duplicate instance or proxi to be used as a subproxy, ignoring
  * fields we don't use in the subproxy. */
 static proxy_instance_t *create_subproxy(gdata_t *gdata, proxy_instance_t *proxi,
@@ -1528,6 +1534,7 @@ static proxy_instance_t *create_subproxy(gdata_t *gdata, proxy_instance_t *proxi
 	proxy_instance_t *subproxy;
 
 	mutex_lock(&gdata->lock);
+	__clear_retired_proxies(gdata);
 	if (gdata->dead_proxies) {
 		/* Recycle an old proxy instance if one exists */
 		subproxy = gdata->dead_proxies;
@@ -1577,38 +1584,61 @@ static proxy_instance_t *__subproxy_by_id(proxy_instance_t *proxy, const int sub
 	return subproxy;
 }
 
-/* Add to the dead list to be recycled if possible */
-static void store_proxy(gdata_t *gdata, proxy_instance_t *proxy)
+/* Seconds a disabled proxy is kept intact before being cleared for reuse, far
+ * longer than any thread that found it before it was disabled holds it */
+#define PROXY_RETIRE_SECS	60
+
+/* Caller holds gdata->lock. Clear proxies retired long enough ago that no
+ * thread still has them, and put them on the dead list to reuse. */
+static void __clear_retired_proxies(gdata_t *gdata)
 {
+	proxy_instance_t *proxy, *tmp;
+	time_t now = time(NULL);
+
+	DL_FOREACH_SAFE(gdata->retiring_proxies, proxy, tmp) {
 #ifdef HAVE_SV2
-	struct sv2_proxy *sv2p = proxy->sv2p;
+		struct sv2_proxy *sv2p = proxy->sv2p;
 #endif
 
-	LOGINFO("Recycling data from proxy %d:%d", proxy->id, proxy->subid);
+		if (now - proxy->retired < PROXY_RETIRE_SECS)
+			continue;
+		DL_DELETE(gdata->retiring_proxies, proxy);
+		dealloc(proxy->enonce1);
+		dealloc(proxy->url);
+		dealloc(proxy->baseurl);
+		dealloc(proxy->auth);
+		dealloc(proxy->pass);
+		dealloc(proxy->enonce1bin);
+		/* connsock heap fields are not covered by the pointers above */
+		dealloc(proxy->cs.buf);
+		dealloc(proxy->cs.url);
+		dealloc(proxy->cs.port);
+		memset(proxy, 0, sizeof(proxy_instance_t));
+#ifdef HAVE_SV2
+		/* Kept for the life of the instance, see sv2_proxy_reset() */
+		proxy->sv2p = sv2p;
+#endif
+		DL_APPEND(gdata->dead_proxies, proxy);
+	}
+}
+
+/* Retire a disabled proxy, to be recycled once no thread can still have it.
+ * Senders, share submission and stats reach proxies without a reference, so
+ * clearing it at once could have them read freed fields or a reused proxy. */
+static void store_proxy(gdata_t *gdata, proxy_instance_t *proxy)
+{
+	LOGINFO("Retiring proxy %d:%d", proxy->id, proxy->subid);
 
 	mutex_lock(&gdata->lock);
-	dealloc(proxy->enonce1);
-	dealloc(proxy->url);
-	dealloc(proxy->baseurl);
-	dealloc(proxy->auth);
-	dealloc(proxy->pass);
-	dealloc(proxy->enonce1bin);
-	/* connsock heap fields are not covered by the pointers above */
-	dealloc(proxy->cs.buf);
-	dealloc(proxy->cs.url);
-	dealloc(proxy->cs.port);
 #ifdef HAVE_SV2
-	/* Free Noise/channel/job state before the instance is zeroed. */
+	/* Its SV2 state is used under its own send_lock, so goes now */
 	sv2_proxy_reset(proxy);
 #endif
 	/* Drop any half-sent reference so send_json_msgq cannot UAF. */
 	proxy->sending = NULL;
-	memset(proxy, 0, sizeof(proxy_instance_t));
-#ifdef HAVE_SV2
-	/* Kept for the life of the instance, see sv2_proxy_reset() */
-	proxy->sv2p = sv2p;
-#endif
-	DL_APPEND(gdata->dead_proxies, proxy);
+	proxy->retired = time(NULL);
+	DL_APPEND(gdata->retiring_proxies, proxy);
+	__clear_retired_proxies(gdata);
 	mutex_unlock(&gdata->lock);
 }
 
