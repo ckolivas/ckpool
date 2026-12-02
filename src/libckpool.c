@@ -1773,13 +1773,15 @@ bool cmdmatch(const char *buf, const char *cmd)
 static const char base64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /* Return a malloced string of *src encoded into mime base 64 */
-char *http_base64(const char *src)
+char *http_base64(const char *source)
 {
+	/* Unsigned, or bytes above 0x7f would be sign extended */
+	const unsigned char *src = (const unsigned char *)source;
 	char *str, *dst;
 	size_t l, hlen;
 	int t, r;
 
-	l = strlen((const char *)src);
+	l = strlen(source);
 	hlen = ((l + 2) / 3) * 4 + 1;
 	str = ckalloc(hlen);
 	dst = str;

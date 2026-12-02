@@ -99,6 +99,12 @@ int main(void)
 
 	check_conversions();
 	check_read_timeout();
+	{
+		char *b64 = http_base64("p\xc3\xa9\xff");
+
+		check(!strcmp(b64, "cMOp/w=="), "http base64 of bytes above 0x7f");
+		free(b64);
+	}
 	check(!workername_error("bcrt1qaddr.worker 1") && workername_error("user,pass") &&
 	      workername_error("user\nx") && workername_error("user\x7f"),
 	      "worker names");
