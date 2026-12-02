@@ -2025,6 +2025,14 @@ static bool sess_connect(void)
 	 * aborts. Senders see no session until it's installed below. */
 	fd = connect_socket(sess.host, sess.port);
 	handshaken = fd >= 0 && sess_handshake(fd, &noise);
+	/* Never installed, so no sender ever sees a failed session */
+	if (!handshaken) {
+		if (noise)
+			sv2_noise_session_free(noise);
+		if (fd >= 0)
+			Close(fd);
+		return false;
+	}
 
 	/* Lifecycle and outbound Noise state share one lock. No old sender may
 	 * observe a half-built replacement session or a reused socket fd. */
@@ -2035,7 +2043,7 @@ static bool sess_connect(void)
 	sess.fd = fd;
 	sess.noise = noise;
 	mutex_unlock(&sess.send_lock);
-	if (!handshaken || !sess_setup()) {
+	if (!sess_setup()) {
 		sess_disconnect();
 		return false;
 	}

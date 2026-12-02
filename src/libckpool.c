@@ -1044,17 +1044,19 @@ int wait_read_select(int sockd, float timeout)
  * slowly they trickle in. Returns len, or -1 on failure or timeout. */
 int read_length_timeout(int sockd, void *buf, int len, int timeout)
 {
-	tv_t start, now;
+	ts_t start, now;
 	int ret, ofs = 0;
 
 	if (unlikely(len < 1 || sockd < 0))
 		return -1;
-	tv_time(&start);
+	/* Not the wall clock, which can be stepped */
+	clock_gettime(CLOCK_MONOTONIC, &start);
 	while (ofs < len) {
 		double left;
 
-		tv_time(&now);
-		left = timeout - tvdiff(&now, &start);
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		left = timeout - ((double)(now.tv_sec - start.tv_sec) +
+				  (now.tv_nsec - start.tv_nsec) / 1e9);
 		if (left <= 0 || wait_read_select(sockd, left) < 1)
 			return -1;
 		ret = recv(sockd, buf + ofs, len - ofs, MSG_DONTWAIT);
