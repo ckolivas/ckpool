@@ -280,6 +280,9 @@ struct stratum_instance {
 	char address[INET6_ADDRSTRLEN];
 	bool node; /* Is this a mining node */
 	bool subscribed;
+	/* Between a subscribe starting and its client getting its first work,
+	 * protected by instance_lock */
+	bool subscribing;
 	/* An authorise that arrived before subscribing finished, held for it.
 	 * Protected by instance_lock */
 	json_params_t *pending_auth;
@@ -8743,40 +8746,47 @@ static void parse_method(sdata_t *sdata, stratum_instance_t *client,
 	if (cmdmatch(method, "mining.subscribe")) {
 		yyjson_mut_doc *doc, *result_doc;
 		yyjson_mut_val *root;
+		json_params_t *jp;
+		bool busy;
 
-		if (unlikely(client->subscribed)) {
+		/* Messages are handled on several threads, so two subscribes
+		 * sent together could otherwise both be handled at once */
+		ck_wlock(&sdata->instance_lock);
+		busy = client->subscribed || client->subscribing;
+		if (!busy)
+			client->subscribing = true;
+		ck_wunlock(&sdata->instance_lock);
+		if (unlikely(busy)) {
 			LOGNOTICE("Client %s %s trying to subscribe twice",
 				  client->identity, client->address);
 			return;
 		}
 		result_doc = parse_subscribe(client, client_id, params_val);
 		/* Shouldn't happen, sanity check */
-		if (unlikely(!result_doc)) {
+		if (unlikely(!result_doc))
 			LOGWARNING("parse_subscribe returned NULL result_doc");
-			return;
+		else {
+			doc = yyjson_mut_doc_new(&ckyyalc);
+			root = yyjson_mut_pack_val(doc, "{sososn}",
+				"result", yyjson_mut_doc_get_root(result_doc),
+				"id", id_val,
+				"error");
+			yyjson_mut_doc_free(result_doc);
+			yyjson_mut_doc_set_root(doc, root);
+
+			stratum_add_yysend(sdata, doc, client_id, SM_SUBSCRIBERESULT);
+			if (likely(client->subscribed))
+				init_client(client, client_id);
 		}
-
-		doc = yyjson_mut_doc_new(&ckyyalc);
-		root = yyjson_mut_pack_val(doc, "{sososn}",
-			"result", yyjson_mut_doc_get_root(result_doc),
-			"id", id_val,
-			"error");
-		yyjson_mut_doc_free(result_doc);
-		yyjson_mut_doc_set_root(doc, root);
-
-		stratum_add_yysend(sdata, doc, client_id, SM_SUBSCRIBERESULT);
-		if (likely(client->subscribed)) {
-			json_params_t *jp;
-
-			init_client(client, client_id);
-			/* Now handle any authorise that was waiting for this */
-			ck_wlock(&sdata->instance_lock);
-			jp = client->pending_auth;
-			client->pending_auth = NULL;
-			ck_wunlock(&sdata->instance_lock);
-			if (jp)
-				ckmsgq_add(sdata->sauthq, jp);
-		}
+		/* Now handle any authorise that was waiting for this, which
+		 * fails if subscribing did */
+		ck_wlock(&sdata->instance_lock);
+		client->subscribing = false;
+		jp = client->pending_auth;
+		client->pending_auth = NULL;
+		ck_wunlock(&sdata->instance_lock);
+		if (jp)
+			ckmsgq_add(sdata->sauthq, jp);
 		return;
 	}
 
@@ -8844,6 +8854,7 @@ static void parse_method(sdata_t *sdata, stratum_instance_t *client,
 	/* We shouldn't really allow unsubscribed users to authorise first but
 	 * some broken stratum implementations do that and we can handle it. */
 	if (cmdmatch(method, "mining.auth")) {
+		bool held = false, dup = false;
 		json_params_t *jp;
 
 		if (unlikely(client->authorised)) {
@@ -8854,16 +8865,23 @@ static void parse_method(sdata_t *sdata, stratum_instance_t *client,
 		jp = create_yyjson_params(client_id, method_val, params_val, id_val);
 		/* Messages are handled on several threads, so an authorise sent
 		 * straight after subscribing can be handled before subscribing
-		 * has finished, and fail for want of it. Hold it until then. */
+		 * has finished, or even started, and fail for want of it. Hold
+		 * it until its client has had its first work. Only one is held,
+		 * and another meanwhile is discarded rather than handled first. */
 		ck_wlock(&sdata->instance_lock);
-		if (!client->subscribed) {
-			if (!client->pending_auth) {
+		if (!client->subscribed || client->subscribing) {
+			if (!client->pending_auth)
 				client->pending_auth = jp;
-				jp = NULL;
-			}
+			else
+				dup = true;
+			held = true;
 		}
 		ck_wunlock(&sdata->instance_lock);
-		if (jp)
+		if (unlikely(dup)) {
+			LOGINFO("Client %s %s sent another authorise before subscribing",
+				client->identity, client->address);
+			discard_json_params(jp);
+		} else if (!held)
 			ckmsgq_add(sdata->sauthq, jp);
 		return;
 	}
