@@ -2790,6 +2790,9 @@ struct sv2_proxy {
 	/* Leading zero pad in the extranonce hole, folded into coinb1 (miner-
 	 * hashed); extranonce_size == pad_len + usable_extranonce. */
 	uint16_t pad_len;
+	/* Changed with send_lock held whenever the channel's extranonce layout
+	 * above changes, so work built on an older one can be refused */
+	uint64_t layout_gen;
 
 	/* Last SetNewPrevHash context (header-internal order) */
 	bool have_prevhash;
@@ -3271,7 +3274,6 @@ static bool sv2_proxy_open(proxy_instance_t *proxi, connsock_t *cs)
 			sp->extranonce_prefix_len = ok.extranonce_prefix_len;
 			memcpy(sp->extranonce_prefix, ok.extranonce_prefix,
 			       ok.extranonce_prefix_len);
-			sp->channel_open = true;
 			/*
 			 * Extranonce hole layout (total U) — miners hash exactly
 			 * this and the pool reconstructs it on SubmitSharesExtended:
@@ -3322,6 +3324,12 @@ static bool sv2_proxy_open(proxy_instance_t *proxi, connsock_t *cs)
 					pad = 0;
 				sp->pad_len = (uint16_t)pad;
 				sp->usable_extranonce = (uint16_t)(en1 + en2);
+				/* Open only once the whole layout is set, under the
+				 * lock custom jobs read it with */
+				mutex_lock(&sp->send_lock);
+				sp->layout_gen++;
+				sp->channel_open = true;
+				mutex_unlock(&sp->send_lock);
 
 				/* enonce1const stays empty; the pad is folded into
 				 * coinb1 (see NewExtendedMiningJob) so the stratifier
@@ -3450,7 +3458,10 @@ bool sv2_proxy_set_custom_job(const struct sv2_jdc_custom_job *cj)
 	struct sv2_proxy_job stage;
 	proxy_instance_t *proxi;
 	struct sv2_proxy *sp;
-	uint16_t eplen, hole;
+	uint16_t eplen, hole, ext_size, pad_len;
+	uint8_t eprefix[SV2_MAX_B0_32];
+	uint32_t channel_id;
+	uint64_t layout_gen;
 	size_t need, plen = 0;
 	uint32_t request_id;
 	uint8_t *buf = NULL;
@@ -3465,8 +3476,22 @@ bool sv2_proxy_set_custom_job(const struct sv2_jdc_custom_job *cj)
 	if (!proxi || !proxi->sv2)
 		return false;
 	sp = proxi->sv2p;
-	if (!sp || !sp->channel_open)
+	if (!sp)
 		return false;
+	/* One consistent view of the channel's layout, as it can change
+	 * underneath us, and sizes and fills below must agree */
+	mutex_lock(&sp->send_lock);
+	if (!sp->channel_open || sp->extranonce_prefix_len > sizeof(eprefix)) {
+		mutex_unlock(&sp->send_lock);
+		return false;
+	}
+	channel_id = sp->channel_id;
+	eplen = sp->extranonce_prefix_len;
+	memcpy(eprefix, sp->extranonce_prefix, eplen);
+	ext_size = sp->extranonce_size;
+	pad_len = sp->pad_len;
+	layout_gen = sp->layout_gen;
+	mutex_unlock(&sp->send_lock);
 	/*
 	 * Phase 2 v1 binds job declaration to the parent entry's channel,
 	 * and this is that channel — but its extranonce layout can have changed
@@ -3474,8 +3499,7 @@ bool sv2_proxy_set_custom_job(const struct sv2_jdc_custom_job *cj)
 	 * accepted then no longer fits. Refuse rather than mine work whose coinbase
 	 * the pool reconstructs differently.
 	 */
-	eplen = sp->extranonce_prefix_len;
-	hole = eplen + sp->extranonce_size;
+	hole = eplen + ext_size;
 	if (cj->hole_len != hole) {
 		LOGWARNING("SV2 proxy %d custom job extranonce hole %u no longer matches "
 			   "the channel's %u — not sending", proxi->id, cj->hole_len, hole);
@@ -3495,7 +3519,7 @@ bool sv2_proxy_set_custom_job(const struct sv2_jdc_custom_job *cj)
 		return false;
 
 	memset(&req, 0, sizeof(req));
-	req.channel_id = sp->channel_id;
+	req.channel_id = channel_id;
 	req.mining_job_token_len = cj->token_len;
 	memcpy(req.mining_job_token, cj->token, cj->token_len);
 	req.version = t->version;
@@ -3527,13 +3551,13 @@ bool sv2_proxy_set_custom_job(const struct sv2_jdc_custom_job *cj)
 	for (i = 0; i < t->merkles; i++)
 		memcpy(stage.merkle_path[i], t->merkle_path[i], 32);
 	stage.en_prefix_len = eplen;
-	memcpy(stage.en_prefix, sp->extranonce_prefix, eplen);
-	stage.coinb1len = cj->lcb_prefix_len + eplen + sp->pad_len;
+	memcpy(stage.en_prefix, eprefix, eplen);
+	stage.coinb1len = cj->lcb_prefix_len + eplen + pad_len;
 	stage.coinb1 = ckalloc(stage.coinb1len);
 	memcpy(stage.coinb1, cj->lcb_prefix, cj->lcb_prefix_len);
-	memcpy(stage.coinb1 + cj->lcb_prefix_len, sp->extranonce_prefix, eplen);
-	if (sp->pad_len)
-		memset(stage.coinb1 + cj->lcb_prefix_len + eplen, 0, sp->pad_len);
+	memcpy(stage.coinb1 + cj->lcb_prefix_len, eprefix, eplen);
+	if (pad_len)
+		memset(stage.coinb1 + cj->lcb_prefix_len + eplen, 0, pad_len);
 	stage.coinb2len = cj->lcb_suffix_len;
 	stage.coinb2 = ckalloc(stage.coinb2len ? stage.coinb2len : 1);
 	memcpy(stage.coinb2, cj->lcb_suffix, cj->lcb_suffix_len);
@@ -3548,6 +3572,14 @@ bool sv2_proxy_set_custom_job(const struct sv2_jdc_custom_job *cj)
 	stage.tmpl = sv2_jdc_template_ref(t);
 
 	mutex_lock(&sp->send_lock);
+	/* Built on a layout that has since changed, so the pool would
+	 * reconstruct its coinbase differently */
+	if (unlikely(sp->layout_gen != layout_gen)) {
+		mutex_unlock(&sp->send_lock);
+		LOGNOTICE("SV2 proxy %d channel layout changed building a custom job, not sending",
+			  proxi->id);
+		goto out;
+	}
 	if (sp->custom_pending) {
 		LOGNOTICE("SV2 proxy %d replacing a custom job req=%u unanswered for %ds",
 			  proxi->id, sp->custom_request_id,
@@ -4097,12 +4129,13 @@ static bool sv2_proxy_new_prefix(struct sv2_proxy *sp,
 	struct sv2_proxy_job dropped = {};
 	bool had_pending = false;
 
-	memcpy(sp->extranonce_prefix, e->extranonce_prefix, e->extranonce_prefix_len);
-	sp->extranonce_prefix_len = e->extranonce_prefix_len;
 	/* A SetCustomMiningJob still in flight was built on the old prefix but
 	 * the pool will apply the new one to it, so its Success would install
 	 * work whose coinbase the pool reconstructs differently. */
 	mutex_lock(&sp->send_lock);
+	memcpy(sp->extranonce_prefix, e->extranonce_prefix, e->extranonce_prefix_len);
+	sp->extranonce_prefix_len = e->extranonce_prefix_len;
+	sp->layout_gen++;
 	if (sp->custom_pending) {
 		sp->custom_pending = false;
 		dropped = sp->custom_stage;
