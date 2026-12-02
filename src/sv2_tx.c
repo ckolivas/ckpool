@@ -66,11 +66,19 @@ bool sv2_read_compact_size(const uint8_t **pp, const uint8_t *end, uint64_t *n)
 		     ((uint64_t)p[2] << 16) | ((uint64_t)p[3] << 24);
 		p += 4;
 	} else {
+		int i;
+
 		if (p + 8 > end)
 			return false;
-		memcpy(n, p, 8);
+		*n = 0;
+		for (i = 7; i >= 0; i--)
+			*n = (*n << 8) | p[i];
 		p += 8;
 	}
+	/* Bitcoin refuses a size that could have been written shorter, so
+	 * nothing it would refuse can be read here as something else */
+	if (sv2_compact_size_len(*n) != (size_t)(p - *pp))
+		return false;
 	*pp = p;
 	return true;
 }
@@ -97,7 +105,10 @@ static bool tx_walk(const uint8_t *tx, size_t max, bool *witness_out,
 		return false;
 	/* version */
 	p += 4;
+	/* Bitcoin refuses any flag but 1 */
 	if (p + 2 <= end && p[0] == 0x00 && p[1] != 0x00) {
+		if (p[1] != 0x01)
+			return false;
 		witness = true;
 		p += 2;
 	}
@@ -113,7 +124,7 @@ static bool tx_walk(const uint8_t *tx, size_t max, bool *witness_out,
 			return false;
 		p += n + 4; /* scriptSig + sequence */
 	}
-	if (!sv2_read_compact_size(&p, end, &nout) || nout > 100000)
+	if (!sv2_read_compact_size(&p, end, &nout) || nout > 100000 || !nout)
 		return false;
 	for (i = 0; i < nout; i++) {
 		if (!sv2_have_bytes(p, end, 8))
@@ -125,11 +136,15 @@ static bool tx_walk(const uint8_t *tx, size_t max, bool *witness_out,
 	}
 	vout_end = p;
 	if (witness) {
+		bool any = false;
+
 		for (i = 0; i < nin; i++) {
 			uint64_t nstack, j, sz;
 
 			if (!sv2_read_compact_size(&p, end, &nstack) || nstack > 10000)
 				return false;
+			if (nstack)
+				any = true;
 			for (j = 0; j < nstack; j++) {
 				if (!sv2_read_compact_size(&p, end, &sz) ||
 				    !sv2_have_bytes(p, end, sz))
@@ -137,6 +152,9 @@ static bool tx_walk(const uint8_t *tx, size_t max, bool *witness_out,
 				p += sz;
 			}
 		}
+		/* Bitcoin refuses a witness flag with no witness */
+		if (!any)
+			return false;
 	}
 	if (!sv2_have_bytes(p, end, 4))
 		return false;
@@ -176,10 +194,13 @@ bool sv2_bitcoin_txid(const uint8_t *tx, size_t len, uint8_t txid_out[32])
 {
 	const uint8_t *vin_start, *vout_end, *locktime;
 	bool witness = false;
+	size_t parsed;
 
 	if (!tx || !txid_out)
 		return false;
-	if (!tx_walk(tx, len, &witness, &vin_start, &vout_end, &locktime, NULL))
+	/* All of it, as trailing bytes would be hashed into a legacy txid */
+	if (!tx_walk(tx, len, &witness, &vin_start, &vout_end, &locktime, &parsed) ||
+	    parsed != len)
 		return false;
 	if (!witness) {
 		gen_hash((uchar *)tx, txid_out, (int)len);

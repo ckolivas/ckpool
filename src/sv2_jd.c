@@ -994,9 +994,12 @@ static bool derive_coinbase_enonce_len(const uint8_t *prefix, uint16_t prefix_le
 		return false;
 	/* version */
 	p += 4;
-	/* Optional BIP141 marker (0x00) + flag (non-zero, typically 0x01). */
-	if (sv2_have_bytes(p, end, 2) && p[0] == 0x00 && p[1] != 0x00)
+	/* Optional BIP141 marker (0x00) + flag, which Bitcoin requires be 1 */
+	if (sv2_have_bytes(p, end, 2) && p[0] == 0x00 && p[1] != 0x00) {
+		if (p[1] != 0x01)
+			return false;
 		p += 2;
+	}
 	/* single coinbase input */
 	if (p >= end || *p != 0x01)
 		return false;

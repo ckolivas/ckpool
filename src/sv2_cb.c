@@ -200,6 +200,9 @@ static bool walk_outputs(const uint8_t *outputs, uint16_t olen, uint64_t *nout,
 			return false;
 		total += v;
 	}
+	/* All of it, as anything after would be dropped */
+	if (p != end)
+		return false;
 	if (rest)
 		*rest = from;
 	if (rest_len)

@@ -120,6 +120,9 @@ static void test_multi_payout(void)
 
 	blen = alloc_blob(blob, true);
 	expect(sv2_cb_outputs_count(blob, (uint16_t)blen) == 2, "blob has two payouts");
+	blob[blen] = 0;
+	expect(sv2_cb_outputs_count(blob, (uint16_t)blen + 1) == -1,
+	       "blob with a trailing byte refused");
 
 	n = sv2_cb_build_outputs(out, sizeof(out), blob, (uint16_t)blen,
 				 5000002820ULL, commitment, sizeof(commitment));
