@@ -1354,7 +1354,8 @@ int _get_fd(int sockd, const char *file, const char *func, const int line)
 		goto out;
 	}
 	if (unlikely(msg.msg_controllen < sizeof(struct cmsghdr) ||
-		     cmptr->cmsg_len < CONTROLLLEN)) {
+		     cmptr->cmsg_len < CONTROLLLEN || cmptr->cmsg_level != SOL_SOCKET ||
+		     cmptr->cmsg_type != SCM_RIGHTS)) {
 		LOGERR("Missing fd control message in get_fd from %s %s:%d", file, func, line);
 		goto out;
 	}
