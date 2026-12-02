@@ -1674,11 +1674,13 @@ static void store_proxy(gdata_t *gdata, proxy_instance_t *proxy)
 {
 	LOGINFO("Retiring proxy %d:%d", proxy->id, proxy->subid);
 
-	mutex_lock(&gdata->lock);
 #ifdef HAVE_SV2
-	/* Its SV2 state is used under its own send_lock, so goes now */
+	/* Its SV2 state is used under its own send_lock, so goes now. Not
+	 * under gdata->lock, as releasing its templates can wait on the
+	 * mining IPC. */
 	sv2_proxy_reset(proxy);
 #endif
+	mutex_lock(&gdata->lock);
 	/* Drop any half-sent reference so send_json_msgq cannot UAF. */
 	proxy->sending = NULL;
 	proxy->retired = time(NULL);
