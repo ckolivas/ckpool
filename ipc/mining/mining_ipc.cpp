@@ -719,23 +719,27 @@ void MiningService::destroy_template(BlockTemplateHolder *h)
 	/* A live cap has to be dropped on the service thread, which releases
 	 * the template server side */
 	try {
-		run([this, h]() -> kj::Promise<void> {
+		/* Returning void, not a promise, so nothing is left for the
+		 * loop to settle once h is deleted. A promise is settled on a
+		 * later turn, which a loop exiting meanwhile never runs, and the
+		 * caller would be thrown to below after h had gone. */
+		run([this, h]() {
 			{
 				std::lock_guard<std::mutex> lock(holders_mutex_);
 
 				holders_.erase(h);
 			}
 			delete h;
-			return kj::READY_NOW;
 		});
 		return;
 	} catch (...) {
 	}
 	/* Its connection has gone, and with it the cap, so it can be freed
 	 * here. A live one can't be, so leak it rather than touch capnp
-	 * state off the service thread. */
+	 * state off the service thread. Only if it's still there, should it
+	 * have been deleted before whatever was thrown. */
 	std::lock_guard<std::mutex> lock(holders_mutex_);
-	if (!h->alive) {
+	if (holders_.count(h) && !h->alive) {
 		holders_.erase(h);
 		delete h;
 	}
