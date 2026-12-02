@@ -186,11 +186,13 @@ bool gen_gbtbase(connsock_t *cs, gbtbase_t *gbt)
 
 	previousblockhash = yyjson_get_str(yyjson_obj_get(res_val, "previousblockhash"));
 	target = yyjson_get_str(yyjson_obj_get(res_val, "target"));
-	version = yyjson_get_num(yyjson_obj_get(res_val, "version"));
-	curtime = yyjson_get_num(yyjson_obj_get(res_val, "curtime"));
+	/* Read as integers, as a real out of range of these would be a
+	 * fatal FE_INVALID converting it */
+	version = yyjson_get_int(yyjson_obj_get(res_val, "version"));
+	curtime = yyjson_get_int(yyjson_obj_get(res_val, "curtime"));
 	bits = yyjson_get_str(yyjson_obj_get(res_val, "bits"));
-	height = yyjson_get_num(yyjson_obj_get(res_val, "height"));
-	coinbasevalue = yyjson_get_num(yyjson_obj_get(res_val, "coinbasevalue"));
+	height = yyjson_get_int(yyjson_obj_get(res_val, "height"));
+	coinbasevalue = yyjson_get_uint(yyjson_obj_get(res_val, "coinbasevalue"));
 	coinbase_aux = yyjson_obj_get(res_val, "coinbaseaux");
 	flags = yyjson_get_str(yyjson_obj_get(coinbase_aux, "flags"));
 	if (!flags)
@@ -309,7 +311,7 @@ int get_blockcount(connsock_t *cs)
 		LOGWARNING("Failed to get result in json response to getblockcount");
 		goto out;
 	}
-	ret = yyjson_get_num(res_val);
+	ret = yyjson_get_int(res_val);
 out:
 	yyjson_doc_free(doc);
 	return ret;

@@ -56,6 +56,17 @@ static void check_conversions(void)
 	check(!memcmp(target, easiest, 32), "NaN diff gives the easiest target");
 	target_from_diff(target, 1);
 	check(memcmp(target, easiest, 32), "diff 1 target");
+	{
+		char buf[16];
+
+		suffix_string(nan(""), buf, sizeof(buf), 0);
+		check(!strcmp(buf, "0"), "NaN suffix string");
+		suffix_string(-5, buf, sizeof(buf), 0);
+		check(!strcmp(buf, "0"), "negative suffix string");
+		suffix_string(HUGE_VAL, buf, sizeof(buf), 3);
+		suffix_string(1500, buf, sizeof(buf), 0);
+		check(!strcmp(buf, "1.5K"), "suffix string");
+	}
 	fedisableexcept(FE_DIVBYZERO | FE_INVALID);
 }
 

@@ -2626,6 +2626,10 @@ void suffix_string(double val, char *buf, size_t bufsiz, int sigdigits)
 	bool decimal = true;
 	double dval;
 
+	/* Comparing NaN, or converting it or a negative value below, would be
+	 * a fatal FE_INVALID */
+	if (unlikely(!isfinite(val) || val < 0))
+		val = 0;
 	if (val >= exa) {
 		val /= peta;
 		dval = val / kilo;
