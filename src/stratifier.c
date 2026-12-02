@@ -7891,7 +7891,9 @@ bool stratifier_sv2_submit_share(int64_t instance_id, int64_t workbase_id,
 		dec_instance_ref(sdata, client);
 		return false;
 	}
-	if (ntime < wb->ntime32 || ntime > wb->ntime32 + 7000) {
+	/* Compared as a difference, so a work time near the end of the range
+	 * can't wrap and let any time through */
+	if ((uint32_t)(ntime - wb->ntime32) > 7000) {
 		snprintf(errbuf, errbufsz, "invalid-ntime");
 		put_workbase(sdata, wb);
 		dec_instance_ref(sdata, client);
