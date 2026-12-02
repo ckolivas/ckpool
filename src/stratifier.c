@@ -10295,8 +10295,13 @@ static void sauth_process(json_params_t *jp)
 		err_val = yyjson_mut_doc_get_root(err_doc);
 	send_yyauth_response(sdata, client_id, ret, jp->yyid_val, err_val);
 	yyjson_mut_doc_free(err_doc);
-	if (!ret)
+	if (!ret) {
+		/* Dropping it here forgets it once its ref goes, so it'd never
+		 * be found to have the connector close it */
+		if (client->dropped && !client->sv2)
+			connector_drop_client(client_id);
 		goto out;
+	}
 
 	if (client->remote) {
 		/* We don't need to keep a record of clients on remote trusted
