@@ -112,6 +112,12 @@ static void test_compact_size(void)
 		expect(q == p, "compact size consumes exactly what it wrote");
 	}
 
+	/* Little endian whatever the host */
+	p = buf;
+	sv2_write_compact_size(&p, 0x0102030405060708ull);
+	expect(p - buf == 9 && buf[0] == 0xff && buf[1] == 0x08 && buf[8] == 0x01,
+	       "64 bit compact size is little endian");
+
 	/* Truncation must fail rather than read past the end. */
 	p = buf;
 	sv2_write_compact_size(&p, 0xffff);

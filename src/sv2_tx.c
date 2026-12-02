@@ -27,9 +27,11 @@ void sv2_write_compact_size(uint8_t **p, uint64_t n)
 		*(*p)++ = (uint8_t)((n >> 16) & 0xff);
 		*(*p)++ = (uint8_t)((n >> 24) & 0xff);
 	} else {
+		int i;
+
 		*(*p)++ = 0xff;
-		memcpy(*p, &n, 8);
-		*p += 8;
+		for (i = 0; i < 8; i++)
+			*(*p)++ = (uint8_t)(n >> (8 * i));
 	}
 }
 
