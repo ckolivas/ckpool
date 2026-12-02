@@ -10714,9 +10714,11 @@ out_status:
 		if (ckpool.proxy && sdata->proxy) {
 			proxy_t *proxy, *proxytmp, *subproxy, *subtmp;
 
+			/* The current proxy can be changed, or be none, at any
+			 * time */
 			mutex_lock(&sdata->proxy_lock);
 			doc = yyjson_mut_pack("{si,si,si}",
-				   "current", sdata->proxy->id,
+				   "current", sdata->proxy ? sdata->proxy->id : -1,
 				   "active", HASH_COUNT(sdata->proxies),
 				   "total", sdata->proxy_count);
 			mutex_unlock(&sdata->proxy_lock);
