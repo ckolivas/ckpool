@@ -286,7 +286,6 @@ typedef struct generator_data gdata_t;
 /* Use a temporary fd when testing server_alive to avoid races on cs->fd */
 static bool server_alive(server_instance_t *si, bool pinging)
 {
-	char *userpass = NULL;
 	bool ret = false;
 	connsock_t *cs;
 	gbtbase_t gbt;
@@ -295,23 +294,9 @@ static bool server_alive(server_instance_t *si, bool pinging)
 	if (si->alive)
 		return true;
 	cs = &si->cs;
-	if (!extract_sockaddr(si->url, &cs->url, &cs->port)) {
-		LOGWARNING("Failed to extract address from %s", si->url);
+	/* Set once before any thread tests it, see setup_servers() */
+	if (unlikely(!cs->url || !cs->port || !cs->auth))
 		return ret;
-	}
-	/* Made once, as it never changes, and other threads' RPCs can be
-	 * using it while this one tests the server */
-	if (!cs->auth) {
-		userpass = strdup(si->auth);
-		realloc_strcat(&userpass, ":");
-		realloc_strcat(&userpass, si->pass);
-		cs->auth = http_base64(userpass);
-		dealloc(userpass);
-		if (!cs->auth) {
-			LOGWARNING("Failed to create base64 auth for %s", si->url);
-			return ret;
-		}
-	}
 
 	fd = connect_socket(cs->url, cs->port);
 	if (fd < 0) {
@@ -6138,11 +6123,10 @@ static void *server_watchdog(void __maybe_unused *arg)
 	return NULL;
 }
 
-/* Unlike cs, none of this changes after startup, so it can be used at any
- * time without racing with server_alive(). */
-static void setup_addrcs(server_instance_t *si)
+/* Set a connsock's address and auth for si, which never change after
+ * startup, so it can be used at any time by any thread */
+static void setup_cs(server_instance_t *si, connsock_t *cs)
 {
-	connsock_t *cs = &si->addrcs;
 	char *userpass;
 
 	cksem_init(&cs->sem);
@@ -6154,6 +6138,8 @@ static void setup_addrcs(server_instance_t *si)
 	ASPRINTF(&userpass, "%s:%s", si->auth, si->pass);
 	cs->auth = http_base64(userpass);
 	dealloc(userpass);
+	if (!cs->auth)
+		LOGWARNING("Failed to create base64 auth for %s", si->url);
 }
 
 static void setup_servers(void)
@@ -6164,7 +6150,6 @@ static void setup_servers(void)
 	ckpool.servers = ckalloc(sizeof(server_instance_t *) * ckpool.btcds);
 	for (i = 0; i < ckpool.btcds; i++) {
 		server_instance_t *si;
-		connsock_t *cs;
 
 		ckpool.servers[i] = ckzalloc(sizeof(server_instance_t));
 		si = ckpool.servers[i];
@@ -6173,10 +6158,10 @@ static void setup_servers(void)
 		si->pass = ckpool.btcdpass[i];
 		si->notify = ckpool.btcdnotify[i];
 		si->id = i;
-		cs = &si->cs;
-		cksem_init(&cs->sem);
-		cksem_post(&cs->sem);
-		setup_addrcs(si);
+		/* Both are used by other threads, the watchdog among them,
+		 * from now on */
+		setup_cs(si, &si->cs);
+		setup_cs(si, &si->addrcs);
 	}
 
 	create_pthread(&pth_watchdog, server_watchdog, NULL);
