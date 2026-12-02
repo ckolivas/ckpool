@@ -5978,10 +5978,14 @@ static yyjson_mut_doc *parse_subscribe(stratum_instance_t *client, const int64_t
 		const char *buf;
 
 		buf = yyjson_mut_get_str(yyjson_mut_arr_get(params_val, 0));
-		if (buf && strlen(buf))
-			client->useragent = strdup(buf);
-		else
-			client->useragent = ckzalloc(1); // Set to ""
+		/* A subscribe that failed after this left it set, and other
+		 * threads may be reading it, so a retry keeps the first */
+		if (!client->useragent) {
+			if (buf && strlen(buf))
+				client->useragent = strdup(buf);
+			else
+				client->useragent = ckzalloc(1); // Set to ""
+		}
 		if (arr_size > 1) {
 			/* This would be the session id for reconnect, it will
 			 * not work for clients on a proxied connection. */
@@ -5999,7 +6003,7 @@ static yyjson_mut_doc *parse_subscribe(stratum_instance_t *client, const int64_t
 				ck_runlock(&ckp_sdata->workbase_lock);
 			}
 		}
-	} else
+	} else if (!client->useragent)
 		client->useragent = ckzalloc(1);
 
 	/* Whitelist cgminer based clients to receive stratum messages */
@@ -6075,7 +6079,10 @@ static yyjson_mut_doc *parse_subscribe(stratum_instance_t *client, const int64_t
 			      n2len);
 	ck_runlock(&sdata->workbase_lock);
 
+	/* Authorises on other threads read it under instance_lock */
+	ck_wlock(&ckp_sdata->instance_lock);
 	client->subscribed = true;
+	ck_wunlock(&ckp_sdata->instance_lock);
 
 	return doc;
 }
@@ -6653,7 +6660,9 @@ static bool parse_authorise(stratum_instance_t *client, yyjson_mut_val *params_v
 		*err_doc = yyjson_string("params missing array entries");
 		goto out;
 	}
-	if (unlikely(!client->useragent)) {
+	/* A subscribe that failed after setting useragent leaves the client
+	 * unsubscribed, and its held authorise is handled all the same */
+	if (unlikely(!client->useragent || (!ckpool.node && !client->subscribed))) {
 		*err_doc = yyjson_string("Failed subscription");
 		goto out;
 	}
