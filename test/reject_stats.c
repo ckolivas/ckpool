@@ -11,6 +11,13 @@
 
 #include "../src/stratifier.c"
 
+/* Freeing a proxy can free workbases, of which these have none */
+ckpool_t ckpool;
+#ifdef HAVE_CAPNP
+void mining_block_template_destroy(mining_block_template __maybe_unused *t) { abort(); }
+#endif
+void yyjson_mut_doc_free(yyjson_mut_doc __maybe_unused *doc) { abort(); }
+
 static void test_client_rejects(void)
 {
 	stratum_instance_t client = {0}, other = {0}, highdiff = {0}, sv2 = {0};
@@ -128,6 +135,28 @@ static void test_queued_custom_tip(void)
 }
 #endif
 
+/* A reaped parent outlives its reaped subproxies, which refer to it */
+static void test_proxy_graveyard(void)
+{
+	proxy_t *parent = ckzalloc(sizeof(*parent));
+	proxy_t *sub = ckzalloc(sizeof(*sub));
+	sdata_t sd = {0};
+	time_t now = time(NULL);
+
+	parent->parent = sub->parent = parent;
+	sub->subid = 1;
+	parent->buried_subs = 1;
+	/* A client bound to the subproxy as it was reaped keeps it */
+	sub->bound_clients = 1;
+	bury_proxy(&sd, sub, now - PROXY_BURY_SECS);
+	bury_proxy(&sd, parent, now - PROXY_BURY_SECS);
+	free_buried_proxies(&sd, now);
+	assert(sd.graveyard == sub && sub->next == parent && !parent->next);
+	sub->bound_clients = 0;
+	free_buried_proxies(&sd, now);
+	assert(!sd.graveyard);
+}
+
 int main(void)
 {
 	int64_t pending = 0, total = 0;
@@ -170,6 +199,7 @@ int main(void)
 	/* A block reset starts a fresh counter. */
 	total = 0;
 	assert(add_rejects(total, 42) == 42);
+	test_proxy_graveyard();
 	puts("reject_stats: all OK");
 	return 0;
 }

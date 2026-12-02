@@ -366,6 +366,7 @@ struct proxy_base {
 	proxy_t *next; /* For the graveyard */
 	proxy_t *prev;
 	time_t buried;	/* When it went in the graveyard */
+	int buried_subs; /* Its subproxies there, which refer to it */
 	int id;
 	int subid;
 
@@ -3914,19 +3915,25 @@ static void bury_proxy(sdata_t *sdata, proxy_t *proxy, const time_t now)
 }
 
 /* Caller holds proxy_lock. Free proxies buried long enough ago, unless a
- * client was bound to one as it was reaped or its workbases are in use. */
+ * client was bound to one as it was reaped or its workbases are in use. A
+ * parent stays till its subproxies there have gone, as they and their
+ * clients refer to it. */
 static void free_buried_proxies(sdata_t *sdata, const time_t now)
 {
 	proxy_t *proxy, *tmp;
 
 	DL_FOREACH_SAFE(sdata->graveyard, proxy, tmp) {
-		if (now - proxy->buried < PROXY_BURY_SECS || proxy->bound_clients)
+		proxy_t *parent = proxy->parent;
+
+		if (now - proxy->buried < PROXY_BURY_SECS || proxy->bound_clients ||
+		    proxy->buried_subs)
 			continue;
 		DL_DELETE(sdata->graveyard, proxy);
 		if (!free_proxy(proxy)) {
 			proxy->buried = now;
 			DL_APPEND(sdata->graveyard, proxy);
-		}
+		} else if (parent && parent != proxy)
+			parent->buried_subs--;
 	}
 }
 
@@ -3969,6 +3976,7 @@ static void reap_proxies(sdata_t *sdata)
 			/* Unlink so lookups miss it from now on */
 			HASH_DELETE(sh, proxy->subproxies, subproxy);
 			proxy->subproxy_count--;
+			proxy->buried_subs++;
 			bury_proxy(sdata, subproxy, now);
 			dead++;
 		}
