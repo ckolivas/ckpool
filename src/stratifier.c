@@ -6866,6 +6866,14 @@ static void account_client_share(pool_stats_t *stats, stratum_instance_t *client
 /* Needs to be entered with client holding a ref count. Rejects are counted
  * towards hashrate only when stale is set, meaning a stale share that met its
  * diff and was not a duplicate. */
+/* The id the next workbase will have, from which a client's new diff applies.
+ * The stratifier numbers its own workbases, leaving workbase_id the next one's,
+ * but a proxy's are numbered upstream and it is the latest one's. */
+static int64_t next_workbase_id(const sdata_t *sdata)
+{
+	return ckpool.proxy ? sdata->workbase_id + 1 : sdata->workbase_id;
+}
+
 static void add_submit(stratum_instance_t *client, const double diff, const bool valid,
 		       const bool stale)
 {
@@ -6893,7 +6901,7 @@ static void add_submit(stratum_instance_t *client, const double diff, const bool
 	 * leaving none to cap the diff with, which then isn't changed */
 	network_diff = 0;
 	ck_rlock(&sdata->workbase_lock);
-	next_blockid = sdata->workbase_id;
+	next_blockid = next_workbase_id(sdata);
 	if (likely(sdata->current_workbase)) {
 		if (ckpool.proxy)
 			network_diff = sdata->current_workbase->diff;
@@ -8824,7 +8832,7 @@ static void suggest_diff(stratum_instance_t *client, const char *method,
 	client->suggest_diff = sdiff;
 	if (client->diff == sdiff)
 		return;
-	client->diff_change_job_id = client->sdata->workbase_id;
+	client->diff_change_job_id = next_workbase_id(client->sdata);
 	client->old_diff = client->diff;
 	client->diff = sdiff;
 	stratum_send_diff(ckpool.sdata, client);

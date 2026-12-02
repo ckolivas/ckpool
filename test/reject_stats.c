@@ -206,6 +206,27 @@ static void test_queued_authorise(void)
 	cklock_destroy(&sd.instance_lock);
 }
 
+/* A diff change applies from the next workbase, so a share on the current one
+ * is still held to the old diff, whether the stratifier numbers workbases or a
+ * proxy's upstream does */
+static void test_diff_change_job(void)
+{
+	sdata_t sd = {0};
+	int64_t current = 19;
+
+	/* The stratifier's workbase_id is the next one's */
+	ckpool.proxy = false;
+	sd.workbase_id = current + 1;
+	assert(current < next_workbase_id(&sd));
+	assert(!(current + 1 < next_workbase_id(&sd)));
+	/* A proxy's is the latest one's, received from upstream */
+	ckpool.proxy = true;
+	sd.workbase_id = current;
+	assert(current < next_workbase_id(&sd));
+	assert(!(current + 1 < next_workbase_id(&sd)));
+	ckpool.proxy = false;
+}
+
 int main(void)
 {
 	int64_t pending = 0, total = 0;
@@ -251,6 +272,7 @@ int main(void)
 	test_proxy_graveyard();
 	test_buried_user_workers();
 	test_queued_authorise();
+	test_diff_change_job();
 	puts("reject_stats: all OK");
 	return 0;
 }
