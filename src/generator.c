@@ -1601,22 +1601,47 @@ static void disable_subproxy(gdata_t *gdata, proxy_instance_t *proxi, proxy_inst
 
 /* Copy the host part of a "host:port" or bare "host" url into buf, dropping the
  * port. Returns false if there is no host. */
+/* The host of a url as extract_sockaddr() connects to it: after any scheme,
+ * up to the first ':' or '/', or a bracketed IPv6 literal kept whole. Taking
+ * it any other way would let a url pass a check on one host while connecting
+ * to another. */
 static bool url_host(char *buf, const size_t bufsize, const char *url)
 {
-	const char *colon;
+	const char *p, *end;
 	size_t len;
 
 	if (!url || !url[0])
 		return false;
-	/* Rightmost colon so IPv6 literals are not truncated at the first
-	 * group separator; a bracketed [::1]:port keeps the bracket which is
-	 * fine for an exact comparison. */
-	colon = strrchr(url, ':');
-	len = colon ? (size_t)(colon - url) : strlen(url);
+	p = strstr(url, "//");
+	p = p ? p + 2 : url;
+	if (*p == '[') {
+		end = strchr(p, ']');
+		if (!end)
+			return false;
+		end++;
+	} else
+		end = p + strcspn(p, ":/");
+	len = (size_t)(end - p);
 	if (!len || len >= bufsize)
 		return false;
-	memcpy(buf, url, len);
+	memcpy(buf, p, len);
 	buf[len] = '\0';
+	return true;
+}
+
+/* A reconnect target must be a plain host name or IPv4 address, nothing that
+ * could change what the url it's put in connects to */
+static bool valid_reconnect_host(const char *host)
+{
+	size_t len = strlen(host);
+	const char *p;
+
+	if (!len || len > 253 || host[0] == '.' || host[len - 1] == '.' || host[0] == '-')
+		return false;
+	for (p = host; *p; p++) {
+		if (!isalnum((unsigned char)*p) && *p != '.' && *p != '-')
+			return false;
+	}
 	return true;
 }
 
@@ -1665,18 +1690,33 @@ static bool parse_reconnect(proxy_instance_t *proxy, yyjson_val *val)
 	}
 
 	new_url = yyjson_get_str(yyjson_arr_get(val, 0));
-	new_port = yyjson_get_sint(yyjson_arr_get(val, 1));
-	/* See if we have an invalid entry listing port as a string instead of
-	 * integer and handle that. */
-	if (!new_port) {
-		const char *newport_string = yyjson_get_str(yyjson_arr_get(val, 1));
+	new_port = 0;
+	if (yyjson_is_int(yyjson_arr_get(val, 1))) {
+		int64_t port = yyjson_get_sint(yyjson_arr_get(val, 1));
 
-		if (newport_string)
-			sscanf(newport_string, "%d", &new_port);
+		if (port > 0 && port <= 65535)
+			new_port = port;
+	} else {
+		/* See if we have an invalid entry listing port as a string
+		 * instead of integer and handle that, strictly. */
+		const char *newport_string = yyjson_get_str(yyjson_arr_get(val, 1));
+		char *endp;
+		long port;
+
+		if (newport_string && *newport_string) {
+			port = strtol(newport_string, &endp, 10);
+			if (!*endp && port > 0 && port <= 65535)
+				new_port = port;
+		}
 	}
 	if (new_url && strlen(new_url) && new_port) {
 		char new_host[256];
 
+		if (!valid_reconnect_host(new_url)) {
+			LOGWARNING("Denied stratum reconnect request to invalid host %s",
+				   new_url);
+			goto out;
+		}
 		if (!url_host(new_host, sizeof(new_host), new_url)) {
 			LOGWARNING("Denied stratum reconnect request to url without host %s",
 				   new_url);
