@@ -2772,6 +2772,11 @@ struct sv2_proxy {
 	/* Lives as long as the struct; everything after it is per connection
 	 * state that sv2_proxy_reset() zeroes. */
 	mutex_t send_lock;		/* serialises outbound Noise encrypt + pending map */
+	/* Changed with send_lock held whenever the channel's extranonce layout
+	 * below changes, or the connection goes, so work built on an older
+	 * one can be refused. Kept across connections so a new one can never
+	 * repeat an old value. */
+	uint64_t layout_gen;
 	double target_diff;	/* target for future jobs, not active work */
 	sv2_noise_session_t *noise;
 	uint32_t channel_id;
@@ -2790,9 +2795,6 @@ struct sv2_proxy {
 	/* Leading zero pad in the extranonce hole, folded into coinb1 (miner-
 	 * hashed); extranonce_size == pad_len + usable_extranonce. */
 	uint16_t pad_len;
-	/* Changed with send_lock held whenever the channel's extranonce layout
-	 * above changes, so work built on an older one can be refused */
-	uint64_t layout_gen;
 
 	/* Last SetNewPrevHash context (header-internal order) */
 	bool have_prevhash;
@@ -2969,6 +2971,7 @@ static void sv2_proxy_reset(proxy_instance_t *proxi)
 	}
 	dealloc(sp->rx);
 	memset((char *)sp + SV2_PROXY_STATE_OFS, 0, sizeof(*sp) - SV2_PROXY_STATE_OFS);
+	sp->layout_gen++;
 	mutex_unlock(&sp->send_lock);
 }
 
@@ -3574,7 +3577,7 @@ bool sv2_proxy_set_custom_job(const struct sv2_jdc_custom_job *cj)
 	mutex_lock(&sp->send_lock);
 	/* Built on a layout that has since changed, so the pool would
 	 * reconstruct its coinbase differently */
-	if (unlikely(sp->layout_gen != layout_gen)) {
+	if (unlikely(!sp->channel_open || sp->layout_gen != layout_gen)) {
 		mutex_unlock(&sp->send_lock);
 		LOGNOTICE("SV2 proxy %d channel layout changed building a custom job, not sending",
 			  proxi->id);

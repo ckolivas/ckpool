@@ -7,6 +7,8 @@ ckpool_t ckpool;
 
 void logmsg(int __maybe_unused level, const char __maybe_unused *fmt, ...) {}
 void sv2_jdc_template_put(struct sv2_jdc_template __maybe_unused *t) {}
+void sv2_jdc_pool_tip_clear(int __maybe_unused proxy_id) {}
+void sv2_noise_session_free(sv2_noise_session_t __maybe_unused *s) {}
 
 int main(void)
 {
@@ -108,5 +110,20 @@ int main(void)
 		sv2_proxy_invalidate_jobs(&sp, NULL);
 	}
 	puts("sv2_proxy_jobs: all OK");
+	/* A reconnect must never bring back a layout generation a custom job
+	 * built on the old connection could match */
+	{
+		proxy_instance_t proxi = {0};
+		struct sv2_proxy *rp = ckzalloc(sizeof(*rp));
+
+		mutex_init(&rp->send_lock);
+		proxi.sv2p = rp;
+		proxi.subid = 1;
+		rp->layout_gen = 5;
+		rp->channel_open = true;
+		sv2_proxy_reset(&proxi);
+		assert(rp->layout_gen == 6 && !rp->channel_open);
+		dealloc(rp);
+	}
 	return 0;
 }
