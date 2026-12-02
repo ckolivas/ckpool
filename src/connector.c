@@ -576,7 +576,8 @@ static int __drop_client(cdata_t *cdata, client_instance_t *client)
 
 	if (client->invalid)
 		goto out;
-	client->invalid = true;
+	/* Read without cdata->lock by a client's reader, see parse_client_msg_sv2() */
+	__atomic_store_n(&client->invalid, true, __ATOMIC_RELEASE);
 	ret = client->fd;
 	/* Stop its events and shut the connection down now, but only close
 	 * the fd once no reference to the client is left, when it's recycled.
