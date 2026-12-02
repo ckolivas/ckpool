@@ -35,6 +35,7 @@
 #include "generator.h"
 #include "connector.h"
 #include "uthash.h"
+#include "utlist.h"
 #include "sv2_codec.h"
 #include "sv2_cb.h"
 #include "sv2_jd.h"
@@ -184,9 +185,10 @@ struct sv2_jd_pending {
 
 struct sv2_jd_token {
 	UT_hash_handle hh;
+	struct sv2_jd_token *client_prev, *client_next;	/* Its client's tokens */
 	uint8_t token[SV2_MAX_JOB_TOKEN];
 	uint8_t token_len;
-	int64_t client_id;
+	int64_t client_id;	/* Fixed once hashed */
 	char user_identifier[SV2_MAX_STR_LEN + 1];
 	time_t created;
 	unsigned int job_refs;	/* mining slots and queued shares pin material */
@@ -228,6 +230,16 @@ static void free_jd_pending_fields(struct sv2_jd_pending *p);
 
 static struct sv2_jd_client *jd_clients;
 static struct sv2_jd_token *jd_tokens;
+
+/* Each client's tokens, so finding them doesn't mean looking through every
+ * token. Kept apart from struct sv2_jd_client, as pinned tokens can outlive
+ * their client. Only token_hash_locked() and token_unhash_locked() change it. */
+struct jd_client_tokens {
+	UT_hash_handle hh;
+	int64_t client_id;
+	struct sv2_jd_token *head;
+};
+static struct jd_client_tokens *jd_client_tokens;
 static struct sv2_tx_cache_ent *tx_cache;
 static struct sv2_jd_coalesce *jd_coalesce;
 static struct sv2_jd_pending *pending_declares; /* simple linked list */
@@ -238,6 +250,48 @@ static int tx_cache_count;
 static uint64_t tx_cache_bytes;
 static uint64_t jd_token_snapshot_bytes;
 static uint64_t jd_snapshot_order;
+
+/* Caller holds jd_lock. The first of a client's tokens, following client_next */
+static struct sv2_jd_token *client_tokens_locked(int64_t client_id)
+{
+	struct jd_client_tokens *ct;
+
+	HASH_FIND_I64(jd_client_tokens, &client_id, ct);
+	return ct ? ct->head : NULL;
+}
+
+/* Caller holds jd_lock. Add a token to the table and its client's list. */
+static void token_hash_locked(struct sv2_jd_token *tok)
+{
+	struct jd_client_tokens *ct;
+
+	HASH_ADD(hh, jd_tokens, token, SV2_JD_TOKEN_BYTES, tok);
+	jd_token_count++;
+	HASH_FIND_I64(jd_client_tokens, &tok->client_id, ct);
+	if (!ct) {
+		ct = ckzalloc(sizeof(*ct));
+		ct->client_id = tok->client_id;
+		HASH_ADD_I64(jd_client_tokens, client_id, ct);
+	}
+	DL_APPEND2(ct->head, tok, client_prev, client_next);
+}
+
+/* Caller holds jd_lock. */
+static void token_unhash_locked(struct sv2_jd_token *tok)
+{
+	struct jd_client_tokens *ct;
+
+	HASH_DEL(jd_tokens, tok);
+	jd_token_count--;
+	HASH_FIND_I64(jd_client_tokens, &tok->client_id, ct);
+	if (likely(ct)) {
+		DL_DELETE2(ct->head, tok, client_prev, client_next);
+		if (!ct->head) {
+			HASH_DEL(jd_client_tokens, ct);
+			dealloc(ct);
+		}
+	}
+}
 static int jd_coalesce_count;
 /* In-flight checkBlock calls (global); not under jd_lock during IPC wait. */
 static mutex_t jd_cb_lock;
@@ -513,10 +567,8 @@ void sv2_jd_drop_client(int64_t client_id)
 		HASH_DEL(jd_clients, c);
 		client_unref_locked(c);
 	}
-	HASH_ITER(hh, jd_tokens, t, tmp) {
-		if (t->client_id == client_id)
-			free_token_locked(t);
-	}
+	DL_FOREACH_SAFE2(client_tokens_locked(client_id), t, tmp, client_next)
+		free_token_locked(t);
 	for (i = 0; i < pending_n; ) {
 		if (pending_declares[i].client_id == client_id) {
 			free_jd_pending_fields(&pending_declares[i]);
@@ -588,8 +640,7 @@ static void free_token_locked(struct sv2_jd_token *t)
 		t->orphaned = true;
 		return;
 	}
-	HASH_DEL(jd_tokens, t);
-	jd_token_count--;
+	token_unhash_locked(t);
 	free_token_snapshot_locked(t);
 	dealloc(t->payout_script);
 	dealloc(t);
@@ -598,11 +649,11 @@ static void free_token_locked(struct sv2_jd_token *t)
 /* Caller holds jd_lock. Return the snapshot displaced by one more declare. */
 static struct sv2_jd_token *snapshot_to_retire_locked(int64_t client_id)
 {
-	struct sv2_jd_token *t, *tmp, *oldest = NULL;
+	struct sv2_jd_token *t, *oldest = NULL;
 	int count = 0;
 
-	HASH_ITER(hh, jd_tokens, t, tmp) {
-		if (t->client_id != client_id || !t->snapshot_order || t->job_refs)
+	DL_FOREACH2(client_tokens_locked(client_id), t, client_next) {
+		if (!t->snapshot_order || t->job_refs)
 			continue;
 		count++;
 		if (!oldest || t->snapshot_order < oldest->snapshot_order)
@@ -615,12 +666,10 @@ static struct sv2_jd_token *snapshot_to_retire_locked(int64_t client_id)
  * redeclare, however, makes that retained snapshot the latest one again. */
 static void note_snapshot_locked(struct sv2_jd_token *tok)
 {
-	struct sv2_jd_token *t, *tmp;
+	struct sv2_jd_token *t;
 
-	HASH_ITER(hh, jd_tokens, t, tmp) {
-		if (t->client_id == tok->client_id)
-			t->latest_snapshot = false;
-	}
+	DL_FOREACH2(client_tokens_locked(tok->client_id), t, client_next)
+		t->latest_snapshot = false;
 	tok->snapshot_order = ++jd_snapshot_order;
 	tok->latest_snapshot = true;
 }
@@ -636,10 +685,10 @@ static bool token_user_match(const struct sv2_jd_token *t, const char *user)
 static struct sv2_jd_token *
 find_client_undeclared_token_locked(int64_t client_id, const char *user)
 {
-	struct sv2_jd_token *t, *tmp, *best = NULL;
+	struct sv2_jd_token *t, *best = NULL;
 
-	HASH_ITER(hh, jd_tokens, t, tmp) {
-		if (t->client_id != client_id || t->declared)
+	DL_FOREACH2(client_tokens_locked(client_id), t, client_next) {
+		if (t->declared)
 			continue;
 		if (!token_user_match(t, user))
 			continue;
@@ -653,11 +702,9 @@ find_client_undeclared_token_locked(int64_t client_id, const char *user)
 static struct sv2_jd_token *
 find_client_oldest_token_locked(int64_t client_id, const char *user)
 {
-	struct sv2_jd_token *t, *tmp, *oldest = NULL;
+	struct sv2_jd_token *t, *oldest = NULL;
 
-	HASH_ITER(hh, jd_tokens, t, tmp) {
-		if (t->client_id != client_id)
-			continue;
+	DL_FOREACH2(client_tokens_locked(client_id), t, client_next) {
 		if (!token_user_match(t, user))
 			continue;
 		if (!oldest || t->created < oldest->created)
@@ -716,6 +763,18 @@ static void expire_old_tokens_locked(time_t now)
 		} else
 			i++;
 	}
+}
+
+/* Caller holds jd_lock. Expiry looks through every token, so do it at most
+ * once a second, rather than on every allocation and declaration. */
+static void expire_tokens_due_locked(time_t now)
+{
+	static time_t last_expiry;
+
+	if (now == last_expiry)
+		return;
+	last_expiry = now;
+	expire_old_tokens_locked(now);
 }
 
 static struct sv2_jd_token *find_token_locked(const uint8_t *tok, uint8_t len)
@@ -1069,13 +1128,11 @@ static uint64_t pending_snapshot_bytes(const struct sv2_jd_pending *p)
 /* Caller holds jd_lock. */
 static uint64_t token_snapshot_client_bytes_locked(int64_t client_id)
 {
-	struct sv2_jd_token *t, *tmp;
+	struct sv2_jd_token *t;
 	uint64_t bytes = 0;
 
-	HASH_ITER(hh, jd_tokens, t, tmp) {
-		if (t->client_id == client_id)
-			bytes += t->snapshot_bytes;
-	}
+	DL_FOREACH2(client_tokens_locked(client_id), t, client_next)
+		bytes += t->snapshot_bytes;
 	return bytes;
 }
 
@@ -1392,7 +1449,7 @@ static int token_accept_declare_locked(struct sv2_jd_pending *pend,
 	struct sv2_jd_token *parent, *tok, *retire;
 	uint64_t snapshot_bytes;
 
-	expire_old_tokens_locked(time(NULL));
+	expire_tokens_due_locked(time(NULL));
 	parent = find_token_locked(pend->token, pend->token_len);
 	if (!parent || parent->client_id != pend->client_id)
 		return 1;
@@ -1469,8 +1526,7 @@ static int token_accept_declare_locked(struct sv2_jd_pending *pend,
 		       parent->payout_script_len);
 	}
 	token_steal_declare_locked(tok, pend, enonce_used, snapshot_bytes, cm);
-	HASH_ADD(hh, jd_tokens, token, SV2_JD_TOKEN_BYTES, tok);
-	jd_token_count++;
+	token_hash_locked(tok);
 	note_snapshot_locked(tok);
 	if (retire)
 		free_token_snapshot_locked(retire);
@@ -2407,7 +2463,7 @@ static uint8_t *handle_allocate(struct sv2_jd_client *c, const uint8_t *payload,
 		return NULL;
 	}
 	now = time(NULL);
-	expire_old_tokens_locked(now);
+	expire_tokens_due_locked(now);
 
 	if (!c->alloc_window_start || now >= c->alloc_window_start + 60) {
 		c->alloc_window_start = now;
@@ -2417,7 +2473,7 @@ static uint8_t *handle_allocate(struct sv2_jd_client *c, const uint8_t *payload,
 	global_full = (jd_token_count >= SV2_JD_MAX_TOKENS_GLOBAL);
 
 	if (per_min_hit || global_full) {
-		struct sv2_jd_token *t, *tmp, *oldest_any = NULL;
+		struct sv2_jd_token *t, *oldest_any = NULL;
 
 		limited = true;
 		/* 1) Newest undeclared for this client+user */
@@ -2439,9 +2495,7 @@ static uint8_t *handle_allocate(struct sv2_jd_client *c, const uint8_t *payload,
 		}
 		if (!reused) {
 			/* 3) Any own token (user_identifier changed mid-session) */
-			HASH_ITER(hh, jd_tokens, t, tmp) {
-				if (t->client_id != c->client_id)
-					continue;
+			DL_FOREACH2(client_tokens_locked(c->client_id), t, client_next) {
 				if (!oldest_any || t->created < oldest_any->created)
 					oldest_any = t;
 			}
@@ -2497,15 +2551,13 @@ static uint8_t *handle_allocate(struct sv2_jd_client *c, const uint8_t *payload,
 		}
 		c->alloc_count++;
 		tok = ckzalloc(sizeof(*tok));
-		tok->token_len = SV2_JD_TOKEN_BYTES;
-		fill_random(tok->token, SV2_JD_TOKEN_BYTES);
+		token_fill_unique_locked(tok);
 		tok->client_id = c->client_id;
 		snprintf(tok->user_identifier, sizeof(tok->user_identifier), "%s",
 			 req.user_identifier);
 		tok->created = now;
 		token_set_payout_from_outputs_locked(tok, outputs, outputs_len);
-		HASH_ADD(hh, jd_tokens, token, SV2_JD_TOKEN_BYTES, tok);
-		jd_token_count++;
+		token_hash_locked(tok);
 
 		memset(&ok, 0, sizeof(ok));
 		ok.request_id = req.request_id;
@@ -3311,7 +3363,7 @@ static void process_push_solution(struct jd_submit_job *job)
 {
 	struct sv2_jd_client *c = job->client;
 	struct sv2_push_solution *sol = &job->sol;
-	struct sv2_jd_token **cands, *tok, *tmp;
+	struct sv2_jd_token **cands, *tok;
 	uint32_t version, ntime, nbits;
 	uint8_t prev[32], header[80];
 	unsigned int n = 0, i;
@@ -3321,9 +3373,8 @@ static void process_push_solution(struct jd_submit_job *job)
 		goto out;
 	mutex_lock(&jd_lock);
 	cands = ckalloc(sizeof(*cands) * (jd_token_count + 1));
-	HASH_ITER(hh, jd_tokens, tok, tmp) {
-		if (tok->client_id == c->client_id && tok->have_custom_commitment &&
-		    tok->coinbase_tx_prefix) {
+	DL_FOREACH2(client_tokens_locked(c->client_id), tok, client_next) {
+		if (tok->have_custom_commitment && tok->coinbase_tx_prefix) {
 			tok->job_refs++;
 			cands[n++] = tok;
 		}
@@ -3486,7 +3537,7 @@ bool sv2_jd_pin_token(const uint8_t *token, uint8_t len)
 
 void sv2_jd_unpin_token(const uint8_t *token, uint8_t len)
 {
-	struct sv2_jd_token *tok, *t, *tmp;
+	struct sv2_jd_token *tok, *t;
 	int64_t client_id;
 	unsigned int unused = 0;
 
@@ -3504,8 +3555,8 @@ void sv2_jd_unpin_token(const uint8_t *token, uint8_t len)
 	}
 	/* Pinning may temporarily extend history, within the byte budgets.
 	 * Once released, retain only the usual recent unused snapshots. */
-	HASH_ITER(hh, jd_tokens, t, tmp) {
-		if (t->client_id == client_id && t->snapshot_order && !t->job_refs)
+	DL_FOREACH2(client_tokens_locked(client_id), t, client_next) {
+		if (t->snapshot_order && !t->job_refs)
 			unused++;
 	}
 	while (unused > SV2_JD_PUSH_TOKEN_CANDIDATES) {

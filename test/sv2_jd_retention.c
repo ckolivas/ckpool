@@ -71,8 +71,7 @@ static struct sv2_jd_token *allocate_token(int64_t client)
 	tok->payout_script_len = 1;
 	tok->payout_script = ckalloc(1);
 	tok->payout_script[0] = 0x51;
-	HASH_ADD(hh, jd_tokens, token, SV2_JD_TOKEN_BYTES, tok);
-	jd_token_count++;
+	token_hash_locked(tok);
 	return tok;
 }
 
@@ -120,6 +119,29 @@ static struct sv2_jd_token *declare(struct sv2_jd_token *tok, uint32_t version)
 	return tok;
 }
 
+/* Every token is on its own client's list exactly once, and no list is empty */
+static void check_token_lists(void)
+{
+	struct jd_client_tokens *ct, *ctmp;
+	struct sv2_jd_token *t, *tmp;
+	int listed = 0;
+
+	HASH_ITER(hh, jd_client_tokens, ct, ctmp) {
+		assert(ct->head);
+		DL_FOREACH2(ct->head, t, client_next) {
+			struct sv2_jd_token *found;
+
+			assert(t->client_id == ct->client_id);
+			HASH_FIND(hh, jd_tokens, t->token, SV2_JD_TOKEN_BYTES, found);
+			assert(found == t);
+			listed++;
+		}
+	}
+	HASH_ITER(hh, jd_tokens, t, tmp)
+		assert(client_tokens_locked(t->client_id));
+	assert(listed == (int)HASH_COUNT(jd_tokens) && listed == jd_token_count);
+}
+
 static void check_accounting(int64_t client, int expected)
 {
 	struct sv2_jd_token *t, *tmp;
@@ -137,6 +159,7 @@ static void check_accounting(int64_t client, int expected)
 	}
 	assert(bytes == jd_token_snapshot_bytes);
 	assert(count == expected && latest == (expected != 0));
+	check_token_lists();
 }
 
 static void check_custom_binding(void)
@@ -294,7 +317,7 @@ static void check_metadata_pressure(void)
 	sv2_jd_unpin_token(pinned_id, sizeof(pinned_id));
 	sv2_jd_drop_client(44);
 	sv2_jd_drop_client(45);
-	assert(!jd_tokens && !jd_token_count && !jd_token_snapshot_bytes);
+	assert(!jd_tokens && !jd_token_count && !jd_token_snapshot_bytes && !jd_client_tokens);
 }
 
 /* New material needs a commitment, which is built without jd_lock, but an
@@ -485,7 +508,7 @@ int main(void)
 	check_accounting(1, 0);
 	check_accounting(2, 1);
 	sv2_jd_drop_client(2);
-	assert(!jd_tokens && !jd_token_count && !jd_token_snapshot_bytes);
+	assert(!jd_tokens && !jd_token_count && !jd_token_snapshot_bytes && !jd_client_tokens);
 	{
 		struct sv2_jd_client *c = client_get(123, true);
 
@@ -512,6 +535,7 @@ int main(void)
 	check_needs_commit();
 	check_coalesce();
 	check_provide_missing();
+	check_token_lists();
 	{
 		struct sv2_jd_client c = {0};
 		struct sv2_setup_connection sc = {0};
