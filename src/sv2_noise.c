@@ -43,6 +43,9 @@ static const char noise_protocol_name[] =
 #define SV2_NOISE_NONCE_WATERMARK	(UINT64_MAX - (UINT64_C(1) << 20))
 
 static uint64_t g_nonce_watermark_hits;
+/* How far back certificates are dated, so a client whose clock is a little
+ * behind ours doesn't find one not yet valid */
+#define SV2_NOISE_CERT_SKEW_SECS	3600
 
 struct cipher_state {
 	uint8_t k[32];
@@ -75,14 +78,14 @@ static bool noise_nonce_has_budget(const struct cipher_state *c, uint64_t need)
 
 static void noise_nonce_watermark_hit(const char *dir, uint64_t n)
 {
-	g_nonce_watermark_hits++;
+	__atomic_fetch_add(&g_nonce_watermark_hits, 1, __ATOMIC_RELAXED);
 	LOGNOTICE("SV2 Noise %s nonce watermark (n=%"PRIu64") — close for re-handshake",
 		  dir, n);
 }
 
 uint64_t sv2_noise_nonce_watermark_hits(void)
 {
-	return g_nonce_watermark_hits;
+	return __atomic_load_n(&g_nonce_watermark_hits, __ATOMIC_RELAXED);
 }
 
 /* Process-wide secp256k1 context (thread-safe for concurrent use after create).
@@ -429,7 +432,7 @@ static bool write_seckey_file(const char *path, const uint8_t sk[32], const char
 	int fd;
 
 	/* Create exclusively when possible so we never clobber an existing key. */
-	fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+	fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
 	if (fd < 0) {
 		if (errno != EEXIST)
 			LOGERR("SV2 failed to create key file %s: %s", path, strerror(errno));
@@ -474,6 +477,7 @@ static bool build_signature_noise_message(const struct sv2_noise_server_keys *ke
 	uint32_t not_valid_after = keys->cert_not_valid_after;
 	time_t now = time(NULL);
 	uint64_t until;
+	bool ok;
 
 	if (now < 0 || (uint64_t)now >= UINT32_MAX || not_valid_after <= valid_from)
 		return false;
@@ -482,7 +486,8 @@ static bool build_signature_noise_message(const struct sv2_noise_server_keys *ke
 	 * renewal lock and retain the same authority and static public keys. */
 	if ((uint64_t)not_valid_after <= (uint64_t)now + 86400) {
 		until = (uint64_t)now + (not_valid_after - valid_from);
-		valid_from = (uint32_t)now;
+		valid_from = now > SV2_NOISE_CERT_SKEW_SECS ?
+			     (uint32_t)(now - SV2_NOISE_CERT_SKEW_SECS) : 0;
 		not_valid_after = until > UINT32_MAX ? UINT32_MAX : (uint32_t)until;
 	}
 
@@ -504,9 +509,10 @@ static bool build_signature_noise_message(const struct sv2_noise_server_keys *ke
 	if (!secp256k1_keypair_create(secp, &keypair, keys->authority_sk))
 		return false;
 	crypto_hash_sha256(mhash, signed_fields, 42);
-	if (!secp256k1_schnorrsig_sign32(secp, out + 10, mhash, &keypair, NULL))
-		return false;
-	return true;
+	ok = secp256k1_schnorrsig_sign32(secp, out + 10, mhash, &keypair, NULL) == 1;
+	/* It holds the authority's secret key */
+	sodium_memzero(&keypair, sizeof(keypair));
+	return ok;
 }
 
 static void handshake_init_hash(sv2_noise_session_t *s)
@@ -551,7 +557,8 @@ bool sv2_noise_load_server_keys(struct sv2_noise_server_keys *keys,
 	if (now < 0 || (uint64_t)now >= UINT32_MAX)
 		return false;
 	keys->cert_version = SV2_NOISE_CERT_VERSION;
-	keys->cert_valid_from = (uint32_t)now;
+	keys->cert_valid_from = now > SV2_NOISE_CERT_SKEW_SECS ?
+				(uint32_t)(now - SV2_NOISE_CERT_SKEW_SECS) : 0;
 	if (valid_days == 0)
 		valid_days = 365;
 	until = (uint64_t)now + (uint64_t)valid_days * 86400;
@@ -723,6 +730,10 @@ static bool handshake_act2(sv2_noise_session_t *s, uint8_t **out, size_t *outlen
 	cs_init_key(&s->send_cs, k2);
 	sodium_memzero(k1, 32);
 	sodium_memzero(k2, 32);
+	/* Nothing after the split needs what made its keys */
+	sodium_memzero(shared, sizeof(shared));
+	sodium_memzero(s->e_sk, sizeof(s->e_sk));
+	sodium_memzero(s->ck, sizeof(s->ck));
 
 	s->handshake_done = true;
 	*outlen = (size_t)(p - buf);
@@ -783,6 +794,9 @@ static bool client_verify_certificate(sv2_noise_session_t *s, const uint8_t sigm
 	uint16_t version;
 	time_t now = time(NULL);
 
+	/* Beyond what the certificate's dates can hold */
+	if (now < 0 || (uint64_t)now > UINT32_MAX)
+		return false;
 	version = (uint16_t)sigmsg[0] | ((uint16_t)sigmsg[1] << 8);
 	if (version != SV2_NOISE_CERT_VERSION) {
 		LOGNOTICE("SV2 client: unsupported server certificate version %u", version);
@@ -906,7 +920,10 @@ bool sv2_noise_client_act2(sv2_noise_session_t *s, const uint8_t *in, size_t inl
 	cs_init_key(&s->recv_cs, k2);
 	sodium_memzero(k1, 32);
 	sodium_memzero(k2, 32);
+	/* Nothing after the split needs what made its keys */
 	sodium_memzero(shared, sizeof(shared));
+	sodium_memzero(s->e_sk, sizeof(s->e_sk));
+	sodium_memzero(s->ck, sizeof(s->ck));
 
 	s->handshake_done = true;
 	LOGDEBUG("SV2 Noise client handshake complete, certificate verified");
