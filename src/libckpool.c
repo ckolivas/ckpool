@@ -1286,6 +1286,8 @@ bool _recv_unix_data(int sockd, struct msghdr *msg, const char *file, const char
 	bool retval = false;
 	int ret;
 
+	if (unlikely(sockd < 0))
+		goto out;
 	ret = wait_read_select(sockd, UNIX_READ_TIMEOUT);
 	if (unlikely(ret < 1)) {
 		LOGERR("Select1 failed in recv_unix_data");
@@ -1304,7 +1306,8 @@ out:
 	return retval;
 }
 
-#define CONTROLLLEN CMSG_LEN(sizeof(int))
+/* Room for one fd's control message, aligned for the next as it must be */
+#define CONTROLLLEN CMSG_SPACE(sizeof(int))
 #define MAXLINE 4096
 
 /* Send a msghdr containing fd via the unix socket sockd */
@@ -1328,7 +1331,7 @@ bool _send_fd(int fd, int sockd, const char *file, const char *func, const int l
 	msg.msg_control = cmptr;
 	cmptr->cmsg_level = SOL_SOCKET;
 	cmptr->cmsg_type = SCM_RIGHTS;
-	cmptr->cmsg_len = CONTROLLLEN;
+	cmptr->cmsg_len = CMSG_LEN(sizeof(int));
 	cm = (int *)CMSG_DATA(cmptr);
 	*cm = fd;
 	buf[1] = 0;
@@ -1347,13 +1350,14 @@ int _get_fd(int sockd, const char *file, const char *func, const int line)
 	char buf[MAXLINE];
 	struct iovec iov[1];
 	struct msghdr msg;
-	struct cmsghdr *cmptr = ckzalloc(CONTROLLLEN);
-	int *cm;
+	struct cmsghdr *cmptr = ckzalloc(CONTROLLLEN), *cmsg;
 
 	memset(&msg, 0, sizeof(struct msghdr));
 	iov[0].iov_base = buf;
 	iov[0].iov_len = sizeof(buf);
 	msg.msg_iov = iov;
+	/* With no iovec, nothing is read, and the fd with it is lost */
+	msg.msg_iovlen = 1;
 	msg.msg_name = NULL;
 	msg.msg_namelen = 0;
 	msg.msg_control = cmptr;
@@ -1364,14 +1368,14 @@ int _get_fd(int sockd, const char *file, const char *func, const int line)
 		 * return fd 0 (stdin) as if the transfer succeeded. */
 		goto out;
 	}
-	if (unlikely(msg.msg_controllen < sizeof(struct cmsghdr) ||
-		     cmptr->cmsg_len < CONTROLLLEN || cmptr->cmsg_level != SOL_SOCKET ||
-		     cmptr->cmsg_type != SCM_RIGHTS)) {
+	cmsg = CMSG_FIRSTHDR(&msg);
+	if (unlikely(!cmsg || (msg.msg_flags & MSG_CTRUNC) ||
+		     cmsg->cmsg_len < CMSG_LEN(sizeof(int)) || cmsg->cmsg_level != SOL_SOCKET ||
+		     cmsg->cmsg_type != SCM_RIGHTS)) {
 		LOGERR("Missing fd control message in get_fd from %s %s:%d", file, func, line);
 		goto out;
 	}
-	cm = (int *)CMSG_DATA(cmptr);
-	newfd = *cm;
+	memcpy(&newfd, CMSG_DATA(cmsg), sizeof(newfd));
 out:
 	free(cmptr);
 	return newfd;

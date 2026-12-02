@@ -2526,13 +2526,18 @@ int main(int argc, char **argv)
 				sockd = open_unix_client(path);
 				if (sockd < 1)
 					break;
-				if (!send_unix_msg(sockd, getfd))
+				if (!send_unix_msg(sockd, getfd)) {
+					Close(sockd);
 					break;
+				}
 				ckpool.oldconnfd[i] = get_fd(sockd);
 				Close(sockd);
 				sockd = ckpool.oldconnfd[i];
-				if (!sockd)
+				/* None, so this one's bound afresh */
+				if (sockd < 0) {
+					ckpool.oldconnfd[i] = 0;
 					break;
+				}
 				if (url_from_socket(sockd, oldurl, oldport)) {
 					LOGWARNING("Inherited old server socket %d url %s:%s !",
 						   i, oldurl, oldport);

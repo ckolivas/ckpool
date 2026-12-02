@@ -89,6 +89,28 @@ static void check_read_timeout(void)
 	close(sv[1]);
 }
 
+/* An fd passed over a unix socket arrives as a working copy of it */
+static void check_fd_passing(void)
+{
+	int sv[2], p[2], fd;
+	char c = 0;
+
+	check(!socketpair(AF_UNIX, SOCK_STREAM, 0, sv), "socketpair");
+	check(!pipe(p), "pipe");
+	check(send_fd(p[1], sv[0]), "send fd");
+	fd = get_fd(sv[1]);
+	check(fd >= 0 && fd != p[1], "receive fd");
+	check(fd >= 0 && write(fd, "z", 1) == 1, "write the received fd");
+	check(read(p[0], &c, 1) == 1 && c == 'z', "through the original");
+	if (fd >= 0)
+		close(fd);
+	check(get_fd(-1) == -1, "no socket, no fd");
+	close(p[0]);
+	close(p[1]);
+	close(sv[0]);
+	close(sv[1]);
+}
+
 int main(void)
 {
 	static const char *bad[] = { "", "A", "AB", "ABC", "A===", "=AAA", "AA=A",
@@ -98,6 +120,7 @@ int main(void)
 	int i, n;
 
 	check_conversions();
+	check_fd_passing();
 	check_read_timeout();
 	{
 		char *b64 = http_base64("p\xc3\xa9\xff");
