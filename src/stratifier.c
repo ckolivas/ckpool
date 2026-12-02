@@ -5557,6 +5557,12 @@ static void *blockupdate(void __maybe_unused *arg)
 			case GETBEST_SUCCESS:
 				if (strcmp(hash, sdata->lastswaphash)) {
 					update_base(sdata, GEN_PRIORITY);
+					/* That only queues the update. Wait for it
+					 * to finish before polling again, or the
+					 * same block is seen as new until then, and
+					 * a second update queued for it. */
+					cksem_wait(&sdata->update_sem);
+					cksem_post(&sdata->update_sem);
 					break;
 				}
 				fallthrough;
