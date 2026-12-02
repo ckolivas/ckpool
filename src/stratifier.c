@@ -7159,27 +7159,27 @@ static double submission_diff(sdata_t *sdata, const stratum_instance_t *client, 
 #include "sv2_jd.h"
 #include "connector.h"
 
-bool stratifier_sv2_snapshot_work(struct sv2_work_snap *out, int64_t instance_id)
+/* Copy what every SV2 channel's work has in common from the current workbase,
+ * with the pool's own coinb2, keeping a reference to the workbase in *wbref
+ * for stratifier_sv2_user_work() until stratifier_sv2_put_base(). Taking this
+ * once for a whole broadcast saves locking the workbase for every channel. */
+bool stratifier_sv2_get_base(struct sv2_work_snap *out, void **wbref)
 {
 	sdata_t *sdata = ckpool.sdata;
-	workbase_t *wb = NULL;
-	stratum_instance_t *client = NULL;
-	bool ok = false;
-	int i, cb2len;
-	uchar *coinb2bin;
+	workbase_t *wb;
+	int i;
 
+	*wbref = NULL;
 	if (!out || !sdata)
 		return false;
 	memset(out, 0, sizeof(*out));
 
-	if (instance_id)
-		client = ref_instance_by_id(sdata, instance_id);
-
 	ck_wlock(&sdata->workbase_lock);
 	wb = sdata->current_workbase;
-	if (!wb || wb->coinb1len > (int)sizeof(out->coinb1)) {
+	if (!wb || wb->coinb1len > (int)sizeof(out->coinb1) ||
+	    wb->coinb2len > (int)sizeof(out->coinb2)) {
 		ck_wunlock(&sdata->workbase_lock);
-		goto out_client;
+		return false;
 	}
 	wb->readcount++;
 	out->wb_id = wb->id;
@@ -7203,6 +7203,8 @@ bool stratifier_sv2_snapshot_work(struct sv2_work_snap *out, int64_t instance_id
 	flip_32(out->prevhash, wb->headerbin + 4);
 	memcpy(out->coinb1, wb->coinb1bin, wb->coinb1len);
 	out->coinb1len = wb->coinb1len;
+	memcpy(out->coinb2, wb->coinb2bin, wb->coinb2len);
+	out->coinb2len = wb->coinb2len;
 	out->enonce1varlen = wb->enonce1varlen;
 	out->enonce2varlen = wb->enonce2varlen;
 	out->merkles = wb->merkles;
@@ -7211,33 +7213,126 @@ bool stratifier_sv2_snapshot_work(struct sv2_work_snap *out, int64_t instance_id
 	for (i = 0; i < out->merkles; i++)
 		memcpy(out->merklebin[i], wb->merklebin[i], 32);
 	ck_wunlock(&sdata->workbase_lock);
+	*wbref = wb;
+	return true;
+}
 
-	if (client) {
-		ck_wlock(&sdata->instance_lock);
-		/* Ensure solo per-user coinb2 exists for this workbase */
-		if (ckpool.btcsolo && client->user_instance &&
-		    client->user_instance->btcaddress)
-			__generate_userwb(sdata, wb, client->user_instance);
-		coinb2bin = __user_coinb2(client, wb, &cb2len);
-		if (cb2len <= (int)sizeof(out->coinb2)) {
-			memcpy(out->coinb2, coinb2bin, cb2len);
-			out->coinb2len = cb2len;
-			ok = true;
-		}
-		ck_wunlock(&sdata->instance_lock);
-	} else {
-		ck_rlock(&sdata->workbase_lock);
-		if (wb->coinb2len <= (int)sizeof(out->coinb2)) {
-			memcpy(out->coinb2, wb->coinb2bin, wb->coinb2len);
-			out->coinb2len = wb->coinb2len;
-			ok = true;
-		}
-		ck_runlock(&sdata->workbase_lock);
+void stratifier_sv2_put_base(void *wbref)
+{
+	if (wbref)
+		put_workbase(ckpool.sdata, wbref);
+}
+
+/* Caller holds instance_lock. Copy client's coinb2 for wb and its enonce1,
+ * returning false if its solo user's coinb2 hasn't been generated yet. */
+static bool __sv2_user_coinb2(const stratum_instance_t *client, const workbase_t *wb,
+			      struct sv2_work_snap *snap, uchar *enonce1, const bool generated)
+{
+	struct userwb *userwb;
+	uchar *coinb2bin;
+	int64_t id = wb->id;
+	int cb2len;
+
+	if (!generated && ckpool.btcsolo && client->user_instance &&
+	    client->user_instance->btcaddress) {
+		HASH_FIND_I64(client->user_instance->userwbs, &id, userwb);
+		if (!userwb)
+			return false;
 	}
-	put_workbase(sdata, wb);
-out_client:
-	if (client)
-		dec_instance_ref(sdata, client);
+	coinb2bin = __user_coinb2(client, wb, &cb2len);
+	if (cb2len <= (int)sizeof(snap->coinb2)) {
+		memcpy(snap->coinb2, coinb2bin, cb2len);
+		snap->coinb2len = cb2len;
+	} else
+		snap->coinb2len = -1;
+	memcpy(enonce1, client->enonce1bin, sizeof(client->enonce1bin));
+	return true;
+}
+
+/*
+ * Fill in snap, a copy of the base from stratifier_sv2_get_base(), for one
+ * SV2 session: its solo user's coinb2, and if merkle_root is given, the merkle
+ * root of its coinbase with its enonce1 and a zero enonce2. Usually only takes
+ * instance_lock for reading, needing to write only to generate a solo user's
+ * coinb2 for this workbase the first time.
+ */
+bool stratifier_sv2_user_work(void *wbref, int64_t instance_id, struct sv2_work_snap *snap,
+			      uint8_t merkle_root[32])
+{
+	sdata_t *sdata = ckpool.sdata;
+	stratum_instance_t *client;
+	workbase_t *wb = wbref;
+	uchar enonce1[sizeof(client->enonce1bin)];
+	bool found = false, done = false;
+
+	if (!sdata || !wb)
+		return false;
+	ck_rlock(&sdata->instance_lock);
+	client = __instance_by_id(sdata, instance_id);
+	if (client && !client->dropped) {
+		found = true;
+		done = __sv2_user_coinb2(client, wb, snap, enonce1, false);
+	}
+	ck_runlock(&sdata->instance_lock);
+	if (found && !done) {
+		ck_wlock(&sdata->instance_lock);
+		client = __instance_by_id(sdata, instance_id);
+		if (client && !client->dropped) {
+			if (client->user_instance)
+				__generate_userwb(sdata, wb, client->user_instance);
+			__sv2_user_coinb2(client, wb, snap, enonce1, true);
+		} else
+			found = false;
+		ck_wunlock(&sdata->instance_lock);
+	}
+	if (snap->coinb2len < 0)
+		return false;
+	/* Without the session, the pool's own coinb2 serves, but there's no
+	 * enonce1 for a merkle root */
+	if (!merkle_root)
+		return true;
+	if (!found)
+		return false;
+	{
+		unsigned char root[32], merkle_sha[64], *coinbase;
+		int cblen, i, en1len = snap->enonce1varlen;
+
+		if (en1len < 1)
+			en1len = 4;
+		coinbase = alloca(snap->coinb1len + en1len + snap->enonce2varlen + snap->coinb2len);
+		memcpy(coinbase, snap->coinb1, snap->coinb1len);
+		cblen = snap->coinb1len;
+		memcpy(coinbase + cblen, enonce1, en1len);
+		cblen += en1len;
+		memset(coinbase + cblen, 0, snap->enonce2varlen);
+		cblen += snap->enonce2varlen;
+		memcpy(coinbase + cblen, snap->coinb2, snap->coinb2len);
+		cblen += snap->coinb2len;
+
+		gen_hash(coinbase, root, cblen);
+		memcpy(merkle_sha, root, 32);
+		for (i = 0; i < snap->merkles; i++) {
+			memcpy(merkle_sha + 32, snap->merklebin[i], 32);
+			gen_hash(merkle_sha, root, 64);
+			memcpy(merkle_sha, root, 32);
+		}
+		/* Raw SHA256d output is already header byte order, which is what
+		 * SV2 NewMiningJob.merkle_root expects. Unlike the v1 share path we
+		 * are not inserting into the word-swapped headerbin, so no flip_32. */
+		memcpy(merkle_root, merkle_sha, 32);
+	}
+	return true;
+}
+
+bool stratifier_sv2_snapshot_work(struct sv2_work_snap *out, int64_t instance_id)
+{
+	void *wbref;
+	bool ok;
+
+	if (!stratifier_sv2_get_base(out, &wbref))
+		return false;
+	ok = !instance_id || stratifier_sv2_user_work(wbref, instance_id, out, NULL);
+	stratifier_sv2_put_base(wbref);
 	return ok;
 }
 
@@ -7487,42 +7582,15 @@ bool stratifier_sv2_merkle_root(int64_t instance_id, uint8_t merkle_root_le[32],
 				uint8_t prevhash_out[32])
 {
 	struct sv2_work_snap snap;
-	unsigned char merkle_root[32], merkle_sha[64], *coinbase;
-	stratum_instance_t *client;
-	sdata_t *sdata = ckpool.sdata;
-	int cblen, i, en1len;
+	void *wbref;
+	bool ok;
 
-	if (!stratifier_sv2_snapshot_work(&snap, instance_id))
+	if (!stratifier_sv2_get_base(&snap, &wbref))
 		return false;
-	client = ref_instance_by_id(sdata, instance_id);
-	if (!client)
+	ok = stratifier_sv2_user_work(wbref, instance_id, &snap, merkle_root_le);
+	stratifier_sv2_put_base(wbref);
+	if (!ok)
 		return false;
-	en1len = snap.enonce1varlen;
-	if (en1len < 1)
-		en1len = 4;
-
-	coinbase = alloca(snap.coinb1len + en1len + snap.enonce2varlen + snap.coinb2len);
-	memcpy(coinbase, snap.coinb1, snap.coinb1len);
-	cblen = snap.coinb1len;
-	memcpy(coinbase + cblen, client->enonce1bin, en1len);
-	cblen += en1len;
-	memset(coinbase + cblen, 0, snap.enonce2varlen);
-	cblen += snap.enonce2varlen;
-	memcpy(coinbase + cblen, snap.coinb2, snap.coinb2len);
-	cblen += snap.coinb2len;
-
-	gen_hash(coinbase, merkle_root, cblen);
-	memcpy(merkle_sha, merkle_root, 32);
-	for (i = 0; i < snap.merkles; i++) {
-		memcpy(merkle_sha + 32, snap.merklebin[i], 32);
-		gen_hash(merkle_sha, merkle_root, 64);
-		memcpy(merkle_sha, merkle_root, 32);
-	}
-	/* Raw SHA256d output is already header byte order, which is what SV2
-	 * NewMiningJob.merkle_root expects. Unlike the v1 share path we are not
-	 * inserting into the word-swapped headerbin, so no flip_32. */
-	memcpy(merkle_root_le, merkle_sha, 32);
-
 	if (wb_id_out)
 		*wb_id_out = snap.wb_id;
 	if (version_out)
@@ -7533,8 +7601,6 @@ bool stratifier_sv2_merkle_root(int64_t instance_id, uint8_t merkle_root_le[32],
 		*nbits_out = snap.nbits;
 	if (prevhash_out)
 		memcpy(prevhash_out, snap.prevhash, 32);
-
-	dec_instance_ref(sdata, client);
 	return true;
 }
 

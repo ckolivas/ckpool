@@ -205,6 +205,33 @@ bool stratifier_sv2_snapshot_work(struct sv2_work_snap __maybe_unused *out,
 	return false;
 }
 
+/* A broadcast takes the common work once, then fills it in for each session */
+static unsigned int bases_held, bases_taken;
+
+bool stratifier_sv2_get_base(struct sv2_work_snap *out, void **wbref)
+{
+	memset(out, 0, sizeof(*out));
+	*wbref = &bases_held;
+	bases_held++;
+	bases_taken++;
+	return true;
+}
+
+bool stratifier_sv2_user_work(void *wbref, int64_t instance_id,
+			      struct sv2_work_snap __maybe_unused *snap,
+			      uint8_t __maybe_unused merkle_root[32])
+{
+	require(wbref == &bases_held && bases_held, "work from a held base");
+	note_push(instance_id);
+	return false;
+}
+
+void stratifier_sv2_put_base(void *wbref)
+{
+	require(wbref == &bases_held && bases_held, "base released once");
+	bases_held--;
+}
+
 bool stratifier_sv2_merkle_root(int64_t instance_id,
 		uint8_t __maybe_unused merkle_root_le[32], int64_t __maybe_unused *wb_id_out,
 		uint32_t __maybe_unused *version_out, uint32_t __maybe_unused *ntime_out,
@@ -822,11 +849,12 @@ static void check_channel_indexes(void)
 	sessions--; /* The stratifier dropped this one, so it won't be closed */
 
 	/* New work goes to every channel except the one without an instance */
-	npushed = tip_changes = 0;
+	npushed = tip_changes = bases_taken = 0;
 	recording = true;
 	sv2_strat_on_work_update(true);
 	recording = false;
 	require(tip_changes == 1 && npushed == 11, "work sent to channels with instances");
+	require(bases_taken == 1 && !bases_held, "one base for the whole broadcast");
 	for (i = 0; i < npushed; i++) {
 		require(pushed[i] > 0 && pushed[i] != instance, "work looked up by live instance");
 		for (j = 0; j < i; j++)
