@@ -8421,7 +8421,9 @@ static yyjson_mut_doc *__user_notify(const workbase_t *wb, const user_instance_t
 static void stratum_broadcast_updates(sdata_t *sdata, bool clean)
 {
 	stratum_instance_t *client, *tmp;
+	ckmsg_t *bulk_send = NULL;
 	yyjson_mut_doc *doc;
+	int messages = 0;
 	workbase_t *wb;
 
 	/* Hold a readcount on the workbase rather than its lock, so each
@@ -8436,9 +8438,17 @@ static void stratum_broadcast_updates(sdata_t *sdata, bool clean)
 	if (unlikely(!wb))
 		return;
 
-	ck_wlock(&sdata->instance_lock);
+	/* Build every client's message without ever releasing the lock, as
+	 * the next client in the table could be dropped and recycled while it
+	 * was released, ending the broadcast early with clients left on stale
+	 * work. Then queue them all at once, as stratum_broadcast does. */
+	ck_rlock(&sdata->instance_lock);
 	HASH_ITER(hh, sdata->stratum_instances, client, tmp) {
-		if (!client->user_instance)
+		ckmsg_t *client_msg;
+		int64_t remote_id;
+		smsg_t *msg;
+
+		if (!client->user_instance || client->dropped)
 			continue;
 		/* Virtual SV2 sessions have no connector client; SV1 notify
 		 * would fail send and drop them. Work is pushed by
@@ -8448,15 +8458,32 @@ static void stratum_broadcast_updates(sdata_t *sdata, bool clean)
 		doc = __user_notify(wb, client->user_instance, clean);
 		if (unlikely(!doc))
 			continue;
-		__inc_instance_ref(client);
-		ck_wunlock(&sdata->instance_lock);
+		/* As stratum_add_yysend does for subclients */
+		if ((remote_id = subclient(client->id))) {
+			stratum_instance_t *remote = __instance_by_id(sdata, remote_id);
+			yyjson_mut_val *root = yyjson_mut_doc_get_root(doc);
 
-		stratum_add_yysend(sdata, doc, client->id, SM_UPDATE);
-
-		ck_wlock(&sdata->instance_lock);
-		__dec_instance_ref(client);
+			if (unlikely(!remote || remote->dropped)) {
+				yyjson_mut_doc_free(doc);
+				continue;
+			}
+			if (remote->trusted)
+				yyjson_mut_obj_add_str(doc, root, "method", stratum_msgs[SM_UPDATE]);
+			else
+				yyjson_mut_obj_add_str(doc, root, "node.method", stratum_msgs[SM_UPDATE]);
+		}
+		client_msg = ckalloc(sizeof(ckmsg_t));
+		msg = ckzalloc(sizeof(smsg_t));
+		msg->doc = doc;
+		msg->client_id = client->id;
+		client_msg->data = msg;
+		DL_APPEND(bulk_send, client_msg);
+		messages++;
 	}
-	ck_wunlock(&sdata->instance_lock);
+	ck_runlock(&sdata->instance_lock);
+
+	if (likely(bulk_send))
+		ssend_bulk_append(sdata, bulk_send, messages);
 
 	ck_wlock(&sdata->workbase_lock);
 	wb->readcount--;
@@ -10238,8 +10265,9 @@ static void *statsupdate(void __maybe_unused *arg)
 		char suffix360[16], suffix1440[16], suffix10080[16];
 		int remote_users = 0, remote_workers = 0, idle_workers = 0;
 		log_entry_t *log_entries = NULL;
-		char_entry_t *char_list = NULL;
-		stratum_instance_t *client;
+		char_entry_t *char_list = NULL, *entries = NULL;
+		stratum_instance_t *client, *next;
+		bool reap = false;
 		user_instance_t *user;
 		char *fname, *s, *sp;
 		yyjson_mut_doc *doc;
@@ -10314,15 +10342,30 @@ static void *statsupdate(void __maybe_unused *arg)
 			}
 
 			ck_wlock(&sdata->instance_lock);
-			/* Drop the reference of the last entry we examined,
-			 * then grab the next client. */
-			__dec_instance_ref(client);
-			client = client->hh.next;
-			/* Grab a reference to this client allowing us to examine
-			 * it without holding the lock */
-			if (likely(client))
-				__inc_instance_ref(client);
+			/* Grab a reference to the next client allowing us to
+			 * examine it without holding the lock, then drop the
+			 * reference of the last entry we examined. */
+			next = client->hh.next;
+			if (likely(next))
+				__inc_instance_ref(next);
+			/* Finish dropping it if it was dropped while we held
+			 * it, as dec_instance_ref() would, or it never goes */
+			if (!__dec_instance_ref(client) && unlikely(client->dropped)) {
+				char *msg = NULL;
+
+				__drop_client(sdata, client, true, &msg);
+				if (msg)
+					add_msg_entry(&entries, &msg);
+				reap = true;
+			}
+			client = next;
 			ck_wunlock(&sdata->instance_lock);
+			if (entries)
+				notice_msg_entries(&entries);
+			if (unlikely(reap)) {
+				reap_proxies(sdata);
+				reap = false;
+			}
 		}
 
 		user = NULL;
