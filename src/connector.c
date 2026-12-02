@@ -859,6 +859,8 @@ static void strip_reserved_keys(yyjson_mut_val *root, const bool strip_address)
 /* Forward decls — defined later in this file. */
 static void queue_sender_send(cdata_t *cdata, client_instance_t *client,
 			      sender_send_t *sender_send);
+static void send_client_bin_ref(cdata_t *cdata, client_instance_t *client,
+				uint8_t *plain, int plainlen);
 static void send_client_bin(cdata_t *cdata, client_instance_t *client,
 			    uint8_t *buf, int len);
 static client_instance_t *ref_client_by_id(cdata_t *cdata, int64_t id);
@@ -930,11 +932,13 @@ static void passthrough_sv2_deliver(cdata_t *cdata, const int64_t id, const char
 		dealloc(plain);
 		return;
 	}
+	/* The queued send takes over our reference */
 	if (likely(client->sv2 && !client->sv2_jd))
-		send_client_bin(cdata, client, plain, (int)len);
-	else
+		send_client_bin_ref(cdata, client, plain, (int)len);
+	else {
 		dealloc(plain);
-	dec_instance_ref(cdata, client);
+		dec_instance_ref(cdata, client);
+	}
 }
 
 /* Upstream pool: send an SV2 frame for a passthrough subclient back to its
