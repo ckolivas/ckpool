@@ -280,6 +280,9 @@ struct stratum_instance {
 	char address[INET6_ADDRSTRLEN];
 	bool node; /* Is this a mining node */
 	bool subscribed;
+	/* An authorise that arrived before subscribing finished, held for it.
+	 * Protected by instance_lock */
+	json_params_t *pending_auth;
 	bool authorising; /* In progress, protected by instance_lock */
 	bool authorised;
 	bool dropped;
@@ -2716,6 +2719,8 @@ static void __kill_instance(sdata_t *sdata, stratum_instance_t *client)
 	free(client->workername);
 	free(client->password);
 	free(client->useragent);
+	if (client->pending_auth)
+		discard_json_params(client->pending_auth);
 	memset(client, 0, sizeof(stratum_instance_t));
 	DL_APPEND2(sdata->recycled_instances, client, recycled_prev, recycled_next);
 }
@@ -8716,8 +8721,18 @@ static void parse_method(sdata_t *sdata, stratum_instance_t *client,
 		yyjson_mut_doc_set_root(doc, root);
 
 		stratum_add_yysend(sdata, doc, client_id, SM_SUBSCRIBERESULT);
-		if (likely(client->subscribed))
+		if (likely(client->subscribed)) {
+			json_params_t *jp;
+
 			init_client(client, client_id);
+			/* Now handle any authorise that was waiting for this */
+			ck_wlock(&sdata->instance_lock);
+			jp = client->pending_auth;
+			client->pending_auth = NULL;
+			ck_wunlock(&sdata->instance_lock);
+			if (jp)
+				ckmsgq_add(sdata->sauthq, jp);
+		}
 		return;
 	}
 
@@ -8790,7 +8805,19 @@ static void parse_method(sdata_t *sdata, stratum_instance_t *client,
 			return;
 		}
 		jp = create_yyjson_params(client_id, method_val, params_val, id_val);
-		ckmsgq_add(sdata->sauthq, jp);
+		/* Messages are handled on several threads, so an authorise sent
+		 * straight after subscribing can be handled before subscribing
+		 * has finished, and fail for want of it. Hold it until then. */
+		ck_wlock(&sdata->instance_lock);
+		if (!client->subscribed) {
+			if (!client->pending_auth) {
+				client->pending_auth = jp;
+				jp = NULL;
+			}
+		}
+		ck_wunlock(&sdata->instance_lock);
+		if (jp)
+			ckmsgq_add(sdata->sauthq, jp);
 		return;
 	}
 
