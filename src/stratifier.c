@@ -5579,10 +5579,11 @@ static void *blockupdate(void __maybe_unused *arg)
 					/* That only queues the update. Wait for it
 					 * to finish before polling again, or the
 					 * same block is seen as new until then, and
-					 * a second update queued for it. */
+					 * a second update queued for it. Then poll at
+					 * the usual pace, which also paces retries if
+					 * it didn't take up the new block. */
 					cksem_wait(&sdata->update_sem);
 					cksem_post(&sdata->update_sem);
-					break;
 				}
 				fallthrough;
 			case GETBEST_FAILED:
