@@ -1630,20 +1630,25 @@ static uint8_t *handle_submit_standard(struct sv2_client *c, const uint8_t *payl
 		return NULL;
 
 	ch = channel_find_ref(c->client_id, sub.channel_id);
-	if (!ch || !ch->standard || !ch->instance_id) {
+	if (!ch || !ch->standard) {
 		channel_put(ch);
 		return submit_error_reply(sub.channel_id, sub.sequence_number,
 					  "invalid-channel-id", replylen);
 	}
 
+	/* Read under sv2_lock, as sv2_strat_clear_instance() can zero it */
 	ensure_lock();
 	mutex_lock(&sv2_lock);
-	ok_job = channel_lookup_job_locked(ch, sub.job_id, &workbase_id, NULL, NULL,
-					   &job_version, &version_rolling, &ch_diff);
 	instance_id = ch->instance_id;
+	if (instance_id)
+		ok_job = channel_lookup_job_locked(ch, sub.job_id, &workbase_id, NULL, NULL,
+						   &job_version, &version_rolling, &ch_diff);
 	mutex_unlock(&sv2_lock);
 	channel_put(ch);
 
+	if (!instance_id)
+		return submit_error_reply(sub.channel_id, sub.sequence_number,
+					  "invalid-channel-id", replylen);
 	if (!ok_job)
 		return submit_error_reply(sub.channel_id, sub.sequence_number,
 					  "invalid-job-id", replylen);
@@ -2169,21 +2174,22 @@ static uint8_t *handle_submit_extended(struct sv2_client *c, const uint8_t *payl
 		return NULL;
 
 	ch = channel_find_ref(c->client_id, sub.base.channel_id);
-	if (!ch || ch->standard || !ch->instance_id) {
+	if (!ch || ch->standard) {
 		channel_put(ch);
 		return submit_error_reply(sub.base.channel_id, sub.base.sequence_number,
 					  "invalid-channel-id", replylen);
 	}
 
+	/* Read under sv2_lock, as sv2_strat_clear_instance() can zero it */
 	ensure_lock();
 	mutex_lock(&sv2_lock);
-	{
+	instance_id = ch->instance_id;
+	if (instance_id) {
 		struct sv2_custom_job *cj_slot = NULL;
 
 		ok_job = channel_lookup_job_locked(ch, sub.base.job_id, &workbase_id,
 						   &is_custom, &cj_slot,
 						   &job_version, &version_rolling, &ch_diff);
-		instance_id = ch->instance_id;
 		en_sz = ch->extranonce_size;
 		en1_len = ch->enonce1_len;
 		if (en1_len > sizeof(en1_snap))
@@ -2215,6 +2221,10 @@ static uint8_t *handle_submit_extended(struct sv2_client *c, const uint8_t *payl
 	mutex_unlock(&sv2_lock);
 	channel_put(ch);
 
+	/* Nothing was reserved or copied without an instance */
+	if (!instance_id)
+		return submit_error_reply(sub.base.channel_id, sub.base.sequence_number,
+					  "invalid-channel-id", replylen);
 	if (!ok_job) {
 		free_custom_job(cj_copy);
 		return submit_error_reply(sub.base.channel_id, sub.base.sequence_number,
@@ -2570,6 +2580,7 @@ uint8_t *sv2_strat_handle_frame(int64_t client_id, const uint8_t *frame,
 		const uint8_t *p = payload, *end = payload + plen;
 		struct sv2_channel *ch;
 		struct sv2_update_channel_error uerr;
+		int64_t instance_id = 0;
 		double new_diff;
 		uint8_t ebuf[64];
 		size_t elen = 0;
@@ -2595,7 +2606,14 @@ uint8_t *sv2_strat_handle_frame(int64_t client_id, const uint8_t *frame,
 			break;
 		}
 		ch = channel_find_ref(client_id, ch_id);
-		if (!ch || !ch->instance_id) {
+		/* Read under sv2_lock, as sv2_strat_clear_instance() can zero it */
+		if (ch) {
+			ensure_lock();
+			mutex_lock(&sv2_lock);
+			instance_id = ch->instance_id;
+			mutex_unlock(&sv2_lock);
+		}
+		if (!ch || !instance_id) {
 			channel_put(ch);
 			memset(&uerr, 0, sizeof(uerr));
 			uerr.channel_id = ch_id;
@@ -2649,7 +2667,7 @@ uint8_t *sv2_strat_handle_frame(int64_t client_id, const uint8_t *frame,
 				mutex_lock(&sv2_lock);
 				applied = ch->diff;
 				mutex_unlock(&sv2_lock);
-				stratifier_sv2_set_diff(ch->instance_id, applied);
+				stratifier_sv2_set_diff(instance_id, applied);
 				LOGNOTICE("SV2 UpdateChannel ch=%u client %"PRId64
 					  " hr=%.0f diff=%.1f (was %.1f)",
 					  ch_id, client_id, (double)nom_hr,
@@ -2667,8 +2685,7 @@ uint8_t *sv2_strat_handle_frame(int64_t client_id, const uint8_t *frame,
 					mutex_lock(&sv2_lock);
 					applied = ch->diff;
 					mutex_unlock(&sv2_lock);
-					stratifier_sv2_set_diff(ch->instance_id,
-								applied);
+					stratifier_sv2_set_diff(instance_id, applied);
 				}
 				LOGDEBUG("SV2 UpdateChannel ch=%u client %"PRId64
 					 " hr=%.0f keeping vardiff %.1f (hint %.1f)",

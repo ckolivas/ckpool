@@ -372,6 +372,12 @@ int main(void)
 		reply = handle_setup(&c, payload, len, &rlen);
 		assert(reply && c.setup_ok && reply[2] == SV2_MSG_SETUP_CONNECTION_SUCCESS);
 		free(reply);
+		/* Only the first successful SetupConnection counts */
+		sc.flags = 0;
+		assert(sv2_encode_setup_connection(payload, sizeof(payload), &len, &sc));
+		rlen = 0;
+		reply = handle_setup(&c, payload, len, &rlen);
+		assert(!reply && !rlen && c.setup_ok && c.full_template);
 	}
 	puts("sv2_jd_retention: all OK");
 	return 0;

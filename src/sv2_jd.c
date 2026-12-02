@@ -1889,6 +1889,14 @@ static uint8_t *handle_setup(struct sv2_jd_client *c, const uint8_t *payload,
 	uint8_t pbuf[64];
 	size_t plen = 0;
 
+	/* SetupConnection MUST be the first message (spec §3.6.1), so ignore any
+	 * repeat. Once set, setup_ok and full_template never change, so queued
+	 * allocations can read them without racing this. */
+	if (c->setup_ok) {
+		LOGINFO("SV2 JD client %"PRId64" ignoring repeated SetupConnection",
+			c->client_id);
+		return NULL;
+	}
 	if (!sv2_decode_setup_connection(payload, len, &sc))
 		return NULL;
 	if (sc.protocol != SV2_PROTOCOL_JOB_DECLARATION) {

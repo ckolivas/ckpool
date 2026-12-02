@@ -736,6 +736,53 @@ static void check_channel_indexes(void)
 	}
 	check_indexes();
 
+	/* Without an instance, shares and updates are refused before anything
+	 * is reserved, rather than reaching the stratifier with instance 0 */
+	require(ch[1][1]->instance_id && !ch[1][1]->standard && ch[1][2]->standard,
+		"one extended and one standard channel");
+	sv2_strat_clear_instance(ch[1][1]->instance_id);
+	sessions--;
+	for (i = 1; i <= 2; i++) {
+		struct sv2_submit_shares_extended sub = {0};
+		struct sv2_submit_shares_error serr;
+		uint8_t payload[128], target[32], *frame, *reply, *p;
+		size_t len, flen, rlen;
+
+		sub.base.channel_id = ch[1][i]->channel_id;
+		sub.base.sequence_number = 7;
+		sub.base.job_id = 1;
+		sub.base.version = 0x20000000;
+		sub.extranonce_len = ch[1][i]->extranonce_size;
+		require(sv2_encode_submit_shares_extended(payload, sizeof(payload), &len, &sub),
+			"encode share");
+		/* A standard share is the first 24 bytes of an extended one */
+		require(sv2_build_frame(SV2_CHANNEL_MSG_BIT, ch[1][i]->standard ?
+			SV2_MSG_SUBMIT_SHARES_STANDARD : SV2_MSG_SUBMIT_SHARES_EXTENDED,
+			payload, ch[1][i]->standard ? 24 : len, &frame, &flen), "share frame");
+		reply = sv2_strat_handle_frame(2, frame, flen, &rlen);
+		require(reply && reply[2] == SV2_MSG_SUBMIT_SHARES_ERROR &&
+			sv2_decode_submit_shares_error(reply + 6, rlen - 6, &serr) &&
+			!strcmp(serr.error_code, "invalid-channel-id") &&
+			!queued_share && !sv2_queued_shares && !sv2_queued_share_bytes,
+			"share for a cleared instance refused");
+		free(reply);
+		free(frame);
+
+		memset(target, 0xff, sizeof(target));
+		p = payload;
+		sv2_write_u32(&p, ch[1][i]->channel_id);
+		sv2_write_f32(&p, 1e12);
+		sv2_write_u256(&p, target);
+		require(sv2_build_frame(SV2_CHANNEL_MSG_BIT, SV2_MSG_UPDATE_CHANNEL,
+			payload, p - payload, &frame, &flen), "update frame");
+		reply = sv2_strat_handle_frame(2, frame, flen, &rlen);
+		require(reply && reply[2] == SV2_MSG_UPDATE_CHANNEL_ERROR &&
+			memmem(reply, rlen, "invalid-channel-id", 18),
+			"update for a cleared instance refused");
+		free(reply);
+		free(frame);
+	}
+
 	/* Batches are listed until sent, and only sent once old enough */
 	expected_client = 1;
 	note_share_success(ch[0][0], 1, 1);
