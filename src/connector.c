@@ -134,6 +134,8 @@ struct client_instance {
 	bool sv2_has_channel;
 	/* Passthrough: the upstream has been sent this client's address */
 	bool sv2_pt_noted;
+	/* The SV2 or JD layer has been told about this client */
+	bool sv2_noted;
 #endif
 };
 
@@ -540,15 +542,6 @@ static int accept_client(cdata_t *cdata, const int epfd, const uint64_t server)
 	HASH_ADD_I64(cdata->clients, id, client);
 	cdata->nfds++;
 	ck_wunlock(&cdata->lock);
-
-#ifdef HAVE_SV2
-	if (client->sv2 && !ckpool.passthrough) {
-		if (client->sv2_jd)
-			sv2_jd_note_client(client->id, client->address_name, (int)server);
-		else
-			sv2_strat_note_client(client->id, client->address_name, (int)server);
-	}
-#endif
 
 	/* We increase the ref count on this client as epoll creates a pointer
 	 * to it. We drop that reference when the socket is closed which
@@ -1024,6 +1017,17 @@ static bool parse_client_msg_sv2(cdata_t *cdata, client_instance_t *client)
 		reply = NULL;
 	}
 	dealloc(reply);
+
+	/* Done here rather than on accept, as these take sv2_lock or jd_lock,
+	 * which the receiver thread must never wait on. Only one thread reads a
+	 * client at a time. */
+	if (nframes && !client->sv2_noted && !ckpool.passthrough) {
+		client->sv2_noted = true;
+		if (client->sv2_jd)
+			sv2_jd_note_client(client->id, client->address_name, client->server);
+		else
+			sv2_strat_note_client(client->id, client->address_name, client->server);
+	}
 
 	for (i = 0; i < nframes; i++) {
 		size_t rlen = 0;
@@ -1544,6 +1548,25 @@ static void expire_redirector_shares(cdata_t *cdata)
 
 /* Waits on fds ready to read on from the list stored in conn_instance and
  * handles the incoming messages */
+#ifdef HAVE_SV2
+/* Once a second, send SV2 share acknowledgements that have waited long enough.
+ * This takes sv2_lock, so it has its own thread rather than holding up the
+ * receiver. */
+static void *sv2_flusher(void __maybe_unused *arg)
+{
+	pthread_detach(pthread_self());
+	rename_proc("csv2flush");
+
+	while (!ckpool.stratifier_ready)
+		cksleep_ms(10);
+	while (42) {
+		cksleep_ms(1000);
+		sv2_strat_flush_aged_shares();
+	}
+	return NULL;
+}
+#endif
+
 static void *receiver(void *arg)
 {
 	time_t last_reap = time(NULL);
@@ -1590,9 +1613,6 @@ static void *receiver(void *arg)
 		if (now_t != last_reap) {
 			last_reap = now_t;
 			reap_idle_clients(cdata);
-#ifdef HAVE_SV2
-			sv2_strat_flush_aged_shares();
-#endif
 			if (ckpool.redirector)
 				expire_redirector_shares(cdata);
 		}
@@ -2706,6 +2726,14 @@ void *connector(void *arg)
 	}
 	cdata->cevents = create_ckmsgqs("cevent", &client_event_processor, threads);
 	create_pthread(&cdata->pth_receiver, receiver, cdata);
+#ifdef HAVE_SV2
+	/* Not only with sv2urls: SV2 miners can also arrive through passthrough */
+	if (!ckpool.passthrough) {
+		pthread_t pth;
+
+		create_pthread(&pth, sv2_flusher, NULL);
+	}
+#endif
 	cdata->start_time = time(NULL);
 
 	ckpool.connector_ready = true;
