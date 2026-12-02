@@ -5652,6 +5652,13 @@ static bool new_enonce1(sdata_t *ckp_sdata, sdata_t *sdata, stratum_instance_t *
 	 * left depending on nonce2 length, we'll always get a changing value
 	 * for every next client.*/
 	ck_wlock(&ckp_sdata->instance_lock);
+	/* Checked again where clients is changed, as subscribes are handled
+	 * on several threads, or more than max_clients could get one */
+	if (proxy && proxy->clients >= proxy->max_clients) {
+		ck_wunlock(&ckp_sdata->instance_lock);
+		LOGWARNING("Proxy reached max clients %"PRId64, proxy->max_clients);
+		return false;
+	}
 	enonce1 = le64toh(ckp_sdata->enonce1_64);
 	enonce1++;
 	client->enonce1_64 = ckp_sdata->enonce1_64 = htole64(enonce1);
@@ -5734,7 +5741,8 @@ static sdata_t *select_sdata(sdata_t *ckp_sdata, const int userid)
 		return NULL;
 	}
 	if (!userid) {
-		if (best->id != global->id || current_headroom(ckp_sdata, &proxy) < 2)
+		/* There may be no current global proxy at all */
+		if (global && (best->id != global->id || current_headroom(ckp_sdata, &proxy) < 2))
 			generator_recruit(global->id, 1);
 	} else {
 		if (best_userproxy_headroom(ckp_sdata, userid) < 2)
@@ -5898,7 +5906,14 @@ static yyjson_mut_doc *parse_subscribe(stratum_instance_t *client, const int64_t
 
 	client->sdata = sdata;
 	if (ckpool.proxy) {
-		LOGINFO("Current %d, selecting proxy %d:%d for client %s", ckp_sdata->proxy->id,
+		int current = -1;
+
+		/* The current proxy can be changed, or be none, at any time */
+		mutex_lock(&ckp_sdata->proxy_lock);
+		if (ckp_sdata->proxy)
+			current = ckp_sdata->proxy->id;
+		mutex_unlock(&ckp_sdata->proxy_lock);
+		LOGINFO("Current %d, selecting proxy %d:%d for client %s", current,
 			sdata->subproxy->id, sdata->subproxy->subid, client->identity);
 	}
 
@@ -5907,7 +5922,7 @@ static yyjson_mut_doc *parse_subscribe(stratum_instance_t *client, const int64_t
 		if (!new_enonce1(ckp_sdata, sdata, client)) {
 			stratum_send_message(sdata, client, "Pool full of clients");
 			client->reject = 3;
-			yyjson_string("Proxy full");
+			return yyjson_string("Proxy full");
 		}
 		LOGINFO("Set new subscription %s to new enonce1 %lx string %s", client->identity,
 			client->enonce1_64, client->enonce1);
