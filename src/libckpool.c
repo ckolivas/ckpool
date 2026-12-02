@@ -67,10 +67,21 @@ void rename_proc(const char *name)
 	prctl(PR_SET_NAME, buf, 0, 0, 0);
 }
 
+/* Threads keep large buffers on their stacks, which fit glibc's default 8MiB
+ * but not every libc's, such as musl's 128KiB, so never give them less */
+#define MIN_THREAD_STACK	(8 << 20)
+
 void create_pthread(pthread_t *thread, void *(*start_routine)(void *), void *arg)
 {
-	int ret = pthread_create(thread, NULL, start_routine,  arg);
+	pthread_attr_t attr;
+	size_t stacksize = 0;
+	int ret;
 
+	pthread_attr_init(&attr);
+	if (!pthread_attr_getstacksize(&attr, &stacksize) && stacksize < MIN_THREAD_STACK)
+		pthread_attr_setstacksize(&attr, MIN_THREAD_STACK);
+	ret = pthread_create(thread, &attr, start_routine, arg);
+	pthread_attr_destroy(&attr);
 	if (unlikely(ret))
 		quit(1, "Failed to pthread_create");
 }
