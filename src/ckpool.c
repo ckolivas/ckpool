@@ -1021,6 +1021,31 @@ yyjson_doc *yyjson_msg_result(const char *msg, yyjson_val **res_val, yyjson_val 
 
 /* Open the file in path, check if there is a pid in there that still exists
  * and if not, write the pid into that file. */
+/* Anyone else who can write to socket_dir can plant the SV2 keys kept there
+ * by default, link the pid files elsewhere, or replace the control sockets,
+ * and if it was made by someone else, as /tmp/<name> can be, they can do so
+ * whenever they like. */
+static void check_socket_dir(void)
+{
+	char *dir = strdup(ckpool.socket_dir);
+	size_t len = strlen(dir);
+	struct stat st;
+
+	/* Without the trailing slash, so a link is seen as one */
+	while (len > 1 && dir[len - 1] == '/')
+		dir[--len] = '\0';
+	if (lstat(dir, &st))
+		quit(1, "Failed to stat directory %s", dir);
+	if (!S_ISDIR(st.st_mode))
+		quit(1, "Socket directory %s is not a directory", dir);
+	if (st.st_uid != geteuid())
+		quit(1, "Socket directory %s is owned by uid %u, not this user's %u",
+		     dir, (unsigned)st.st_uid, (unsigned)geteuid());
+	if ((st.st_mode & S_IWOTH) || ((st.st_mode & S_IWGRP) && st.st_gid != ckpool.gr_gid))
+		quit(1, "Socket directory %s is writable by other users", dir);
+	free(dir);
+}
+
 static bool write_pid(const char *path, proc_instance_t *pi, const pid_t pid, const pid_t oldpid)
 {
 	FILE *fp;
@@ -1030,10 +1055,16 @@ static bool write_pid(const char *path, proc_instance_t *pi, const pid_t pid, co
 		terminate_oldpid(pi, oldpid);
 	}
 
-	fp = fopen(path, "we");
-	if (!fp) {
-		LOGERR("Failed to open file %s", path);
-		return false;
+	{
+		int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0640);
+
+		fp = fd < 0 ? NULL : fdopen(fd, "w");
+		if (!fp) {
+			LOGERR("Failed to open file %s", path);
+			if (fd >= 0)
+				close(fd);
+			return false;
+		}
 	}
 	fprintf(fp, "%d", pid);
 	fclose(fp);
@@ -2262,6 +2293,7 @@ int main(int argc, char **argv)
 		ret = mkdir(ckpool.socket_dir, 0750);
 		if (ret && errno != EEXIST)
 			quit(1, "Failed to make directory %s", ckpool.socket_dir);
+		check_socket_dir();
 	}
 
 	parse_config();

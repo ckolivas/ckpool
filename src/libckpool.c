@@ -907,7 +907,7 @@ int _open_unix_server(const char *server_path, const char *file, const char *fun
 		goto out;
 	}
 
-	if (!stat(server_path, &buf)) {
+	if (!lstat(server_path, &buf)) {
 		if ((buf.st_mode & S_IFMT) == S_IFSOCK) {
 			ret = unlink(server_path);
 			if (ret) {
@@ -931,7 +931,13 @@ int _open_unix_server(const char *server_path, const char *file, const char *fun
 	serveraddr.sun_family = AF_UNIX;
 	strcpy(serveraddr.sun_path, server_path);
 
-	ret = bind(sockd, (struct sockaddr *)&serveraddr, sizeof(serveraddr));
+	/* Others never have access, not even between bind and chmod */
+	{
+		mode_t old_umask = umask(S_IRWXO);
+
+		ret = bind(sockd, (struct sockaddr *)&serveraddr, sizeof(serveraddr));
+		umask(old_umask);
+	}
 	if (unlikely(ret < 0)) {
 		LOGERR("Failed to bind to socket in open_unix_server");
 		close_unix_socket(sockd, server_path);
@@ -940,8 +946,12 @@ int _open_unix_server(const char *server_path, const char *file, const char *fun
 	}
 
 	ret = chmod(server_path, mode);
-	if (unlikely(ret < 0))
-		LOGERR("Failed to set mode in open_unix_server - continuing");
+	if (unlikely(ret < 0)) {
+		LOGERR("Failed to set mode in open_unix_server");
+		close_unix_socket(sockd, server_path);
+		sockd = -1;
+		goto out;
+	}
 
 	ret = listen(sockd, SOMAXCONN);
 	if (unlikely(ret < 0)) {
@@ -1077,6 +1087,16 @@ int read_length(int sockd, void *buf, int len)
 	return ofs;
 }
 
+/* Each part of a message has to arrive within its timeout, however slowly it
+ * trickles in, or one peer could hold up the thread reading it for good. No
+ * timeout waits as long as it takes. */
+static int read_unix_length(int sockd, void *buf, int len, int timeout)
+{
+	if (timeout > 0)
+		return read_length_timeout(sockd, buf, len, timeout);
+	return read_length(sockd, buf, len);
+}
+
 /* Use a standard message across the unix sockets:
  * 4 byte length of message as little endian encoded uint32_t followed by the
  * string. Return NULL in case of failure. */
@@ -1086,14 +1106,8 @@ char *_recv_unix_msg(int sockd, int timeout1, int timeout2, const char *file, co
 	uint32_t msglen;
 	int ret, ern;
 
-	ret = wait_read_select(sockd, timeout1);
-	if (unlikely(ret < 1)) {
-		ern = errno;
-		LOGERR("Select1 failed in recv_unix_msg (%d)", ern);
-		goto out;
-	}
 	/* Get message length */
-	ret = read_length(sockd, &msglen, 4);
+	ret = read_unix_length(sockd, &msglen, 4, timeout1);
 	if (unlikely(ret < 4)) {
 		ern = errno;
 		LOGERR("Failed to read 4 byte length in recv_unix_msg (%d?)", ern);
@@ -1109,24 +1123,11 @@ char *_recv_unix_msg(int sockd, int timeout1, int timeout2, const char *file, co
 		LOGWARNING("Invalid message length %u sent to recv_unix_msg", msglen);
 		goto out;
 	}
-	ret = wait_read_select(sockd, timeout2);
-	if (unlikely(ret < 1)) {
-		ern = errno;
-		LOGERR("Select2 failed in recv_unix_msg (%d)", ern);
-		goto out;
-	}
-	/* Bound the body read. It is a blocking MSG_WAITALL loop issued from
-	 * the single threaded accept loops, so a peer that sends a length then
-	 * stalls would otherwise freeze all pool IPC indefinitely. */
-	{
-		struct timeval tv;
-
-		tv.tv_sec = timeout2 > 0 ? timeout2 : 60;
-		tv.tv_usec = 0;
-		setsockopt(sockd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-	}
+	/* Bound the body read too, as it is issued from the single threaded
+	 * accept loops, so a peer that sends a length then stalls would
+	 * otherwise freeze all pool IPC indefinitely. */
 	buf = ckzalloc(msglen + 1);
-	ret = read_length(sockd, buf, msglen);
+	ret = read_unix_length(sockd, buf, msglen, timeout2 > 0 ? timeout2 : 60);
 	if (unlikely(ret < 0 || (uint32_t)ret < msglen)) {
 		ern = errno;
 		LOGERR("Failed to read %u bytes in recv_unix_msg (%d?)", msglen, ern);
@@ -1203,6 +1204,13 @@ bool _send_unix_msg(int sockd, const char *buf, int timeout, const char *file, c
 		goto out;
 	}
 	msglen = htole32(len);
+	/* A peer that doesn't read would otherwise hold up this thread for
+	 * good once its socket buffer is full */
+	if (timeout > 0) {
+		struct timeval tv = { timeout, 0 };
+
+		setsockopt(sockd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+	}
 	ret = wait_write_select(sockd, timeout);
 	if (unlikely(ret < 1)) {
 		ern = errno;

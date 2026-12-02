@@ -361,16 +361,39 @@ static bool generate_ellswift_keypair(secp256k1_context *secp, uint8_t sk[32],
  *   - One line of 64 lowercase/uppercase hex characters = 32-byte seckey
  * Permissions should be 0600. Files are written mode 0600 when created.
  */
-static bool read_seckey_file(const char *path, uint8_t sk[32])
+/* Returns 1 with the key read, 0 if there is no key file, or -1 if there is
+ * one but it can't be used. Anyone else who could have written it could have
+ * planted a key they know, and anyone who can read it could impersonate the
+ * pool, so it must be this user's own regular file, with no access for
+ * anyone else. */
+static int read_seckey_file(const char *path, uint8_t sk[32])
 {
 	FILE *f;
 	char line[256];
 	char hex[65];
+	struct stat st;
 	size_t n = 0;
+	int fd;
 
-	f = fopen(path, "re");
-	if (!f)
-		return false;
+	fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0) {
+		if (errno == ENOENT)
+			return 0;
+		LOGERR("SV2 failed to open key file %s: %s", path, strerror(errno));
+		return -1;
+	}
+	if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+	    (st.st_mode & (S_IRWXG | S_IRWXO))) {
+		LOGERR("SV2 key file %s must be a regular file owned by this user with "
+		       "mode 0600 or stricter", path);
+		close(fd);
+		return -1;
+	}
+	f = fdopen(fd, "r");
+	if (!f) {
+		close(fd);
+		return -1;
+	}
 	hex[0] = '\0';
 	while (fgets(line, sizeof(line), f)) {
 		char *p = line;
@@ -389,11 +412,14 @@ static bool read_seckey_file(const char *path, uint8_t sk[32])
 		break;
 	}
 	fclose(f);
-	if (n != 64)
-		return false;
-	if (!hex2bin(sk, hex, 32))
-		return false;
-	return true;
+	if (n != 64 || !hex2bin(sk, hex, 32)) {
+		sodium_memzero(hex, sizeof(hex));
+		LOGERR("SV2 key file %s has no 64 hex digit key", path);
+		return -1;
+	}
+	sodium_memzero(hex, sizeof(hex));
+	sodium_memzero(line, sizeof(line));
+	return 1;
 }
 
 static bool write_seckey_file(const char *path, const uint8_t sk[32], const char *label)
@@ -510,6 +536,7 @@ bool sv2_noise_load_server_keys(struct sv2_noise_server_keys *keys,
 	time_t now = time(NULL);
 	bool ok = false;
 	bool auth_new = false, static_new = false;
+	int rd = 0;
 	uint64_t until;
 
 	memset(keys, 0, sizeof(*keys));
@@ -530,9 +557,13 @@ bool sv2_noise_load_server_keys(struct sv2_noise_server_keys *keys,
 	until = (uint64_t)now + (uint64_t)valid_days * 86400;
 	keys->cert_not_valid_after = until > UINT32_MAX ? UINT32_MAX : (uint32_t)until;
 
-	/* Authority seckey */
-	if (authority_path && authority_path[0] &&
-	    read_seckey_file(authority_path, keys->authority_sk)) {
+	/* Authority seckey. One that's there but can't be used mustn't be
+	 * replaced by a new one without anyone noticing. */
+	if (authority_path && authority_path[0])
+		rd = read_seckey_file(authority_path, keys->authority_sk);
+	if (rd < 0)
+		goto out;
+	if (rd) {
 		if (!seckey_to_pubs(secp, keys->authority_sk, NULL, keys->authority_xonly)) {
 			LOGERR("SV2 authority key file %s is not a valid secp256k1 seckey",
 			       authority_path);
@@ -553,8 +584,12 @@ bool sv2_noise_load_server_keys(struct sv2_noise_server_keys *keys,
 	}
 
 	/* Server static seckey (+ ElligatorSwift pub for handshake) */
-	if (static_path && static_path[0] &&
-	    read_seckey_file(static_path, keys->static_sk)) {
+	rd = 0;
+	if (static_path && static_path[0])
+		rd = read_seckey_file(static_path, keys->static_sk);
+	if (rd < 0)
+		goto out;
+	if (rd) {
 		if (!seckey_to_pubs(secp, keys->static_sk, keys->static_ellswift,
 				    keys->static_xonly)) {
 			LOGERR("SV2 static key file %s is not a valid secp256k1 seckey",
