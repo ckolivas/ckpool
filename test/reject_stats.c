@@ -173,6 +173,39 @@ static void test_buried_user_workers(void)
 	assert(!sd.dead_users);
 }
 
+/* An authorise queued behind one that failed once its client had a user, as
+ * when both arrive in one read, must not have it added to a user again */
+static void test_queued_authorise(void)
+{
+	stratum_instance_t *client = ckzalloc(sizeof(*client));
+	user_instance_t user = {0};
+	sdata_t sd = {0};
+
+	cklock_init(&sd.instance_lock);
+	client->id = 42;
+	HASH_ADD_I64(sd.stratum_instances, id, client);
+	assert(preauth_ref_instance_by_id(&sd, 42) == client);
+	assert(client->authorising && client->ref == 1);
+	/* A user mismatch on a userproxy, or a throttled user */
+	client->user_instance = &user;
+	DL_APPEND2(user.clients, client, user_prev, user_next);
+	client->reject = 3;
+	client->authorising = false;
+	assert(!preauth_ref_instance_by_id(&sd, 42));
+	assert(!client->authorising && client->ref == 1);
+	/* No user could be made for it */
+	client->user_instance = NULL;
+	assert(!preauth_ref_instance_by_id(&sd, 42));
+	/* On a user however its authorise failed */
+	client->reject = 0;
+	client->user_instance = &user;
+	assert(!preauth_ref_instance_by_id(&sd, 42));
+	assert(user.clients == client && !client->user_next);
+	HASH_DEL(sd.stratum_instances, client);
+	free(client);
+	cklock_destroy(&sd.instance_lock);
+}
+
 int main(void)
 {
 	int64_t pending = 0, total = 0;
@@ -217,6 +250,7 @@ int main(void)
 	assert(add_rejects(total, 42) == 42);
 	test_proxy_graveyard();
 	test_buried_user_workers();
+	test_queued_authorise();
 	puts("reject_stats: all OK");
 	return 0;
 }

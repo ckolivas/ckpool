@@ -10240,7 +10240,9 @@ static void sshare_process(struct shareq_item *si)
 }
 
 /* As ref_instance_by_id but only returns clients not authorising or authorised,
- * and sets the authorising flag */
+ * and sets the authorising flag. An authorise that failed once it had a user
+ * leaves its client tagged for lazy invalidation and on that user's list, so
+ * another authorise queued behind it must not add it to a user again. */
 static stratum_instance_t *preauth_ref_instance_by_id(sdata_t *sdata, const int64_t id)
 {
 	stratum_instance_t *client;
@@ -10248,7 +10250,8 @@ static stratum_instance_t *preauth_ref_instance_by_id(sdata_t *sdata, const int6
 	ck_wlock(&sdata->instance_lock);
 	client = __instance_by_id(sdata, id);
 	if (client) {
-		if (client->dropped || client->authorising || client->authorised)
+		if (client->dropped || client->authorising || client->authorised ||
+		    client->reject >= 3 || client->user_instance)
 			client = NULL;
 		else {
 			__inc_instance_ref(client);
