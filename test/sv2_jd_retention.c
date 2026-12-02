@@ -51,6 +51,11 @@ void connector_sv2_send_plain(int64_t __maybe_unused client_id, uint8_t *plain,
 	free(plain);
 }
 
+int stratifier_sv2_tip_height(void)
+{
+	return 0;
+}
+
 /* No tip known */
 bool stratifier_sv2_tip_for_jd(uint32_t __maybe_unused *version_out,
 			       uint32_t __maybe_unused *ntime_out,
@@ -320,6 +325,92 @@ static void check_metadata_pressure(void)
 	assert(!jd_tokens && !jd_token_count && !jd_token_snapshot_bytes && !jd_client_tokens);
 }
 
+static uint8_t *put_output(uint8_t *p, uint64_t value, const uint8_t *script, uint8_t len)
+{
+	int i;
+
+	for (i = 0; i < 8; i++)
+		*p++ = (uint8_t)(value >> (8 * i));
+	*p++ = len;
+	memcpy(p, script, len);
+	return p + len;
+}
+
+/*
+ * A coinbase whose suffix starts with a complete output paying the pool, read
+ * as such with the extranonce length derived from its prefix, but which is
+ * just more scriptSig with a shorter one, after which the real outputs pay
+ * someone else. Whatever length checkBlock accepts it with, its payout must
+ * be checked with that same length, and with the derived length it must be
+ * refused for the transaction it leaves unread.
+ */
+static void check_payout_extranonce(void)
+{
+	uint8_t pool[22] = {0x00, 0x14, 1, 2, 3}, thief[22] = {0x00, 0x14, 9, 9, 9};
+	const uint8_t conf = 8, fake = 4 + 1 + 8 + 1 + sizeof(pool);
+	uint8_t prefix[64], suffix[160], *p, derived = 0;
+	struct sv2_jd_pending pend = {0};
+
+	p = prefix;
+	*p++ = 2; *p++ = 0; *p++ = 0; *p++ = 0;		/* version */
+	*p++ = 1;					/* one input */
+	memset(p, 0, 36);				/* null prevout */
+	p += 36;
+	*p++ = 4 + conf + fake;				/* scriptSig length */
+	*p++ = 3; *p++ = 1; *p++ = 2; *p++ = 3;		/* height push */
+	pend.coinbase_tx_prefix = prefix;
+	pend.coinbase_tx_prefix_len = p - prefix;
+
+	p = suffix;
+	memset(p, 0xff, 4);				/* fake nSequence */
+	p += 4;
+	*p++ = 1;
+	p = put_output(p, 5000000000ULL, pool, sizeof(pool));
+	memset(p, 0xff, 4);				/* real nSequence */
+	p += 4;
+	*p++ = 1;
+	p = put_output(p, 5000000000ULL, thief, sizeof(thief));
+	memset(p, 0, 4);				/* locktime */
+	p += 4;
+	pend.coinbase_tx_suffix = suffix;
+	pend.coinbase_tx_suffix_len = p - suffix;
+	memcpy(pend.payout_script, pool, sizeof(pool));
+	pend.payout_script_len = sizeof(pool);
+
+	assert(derive_coinbase_enonce_len(prefix, pend.coinbase_tx_prefix_len, &derived) &&
+	       derived == conf + fake);
+	assert(!pending_funds_payout(&pend, derived, NULL));
+	assert(!pending_funds_payout(&pend, conf, NULL));
+	/* Validation tries the configured length too, and refuses it before
+	 * checkBlock could accept it */
+	{
+		uint8_t *reply;
+		size_t rlen = 0;
+
+		ckpool.nonce1length = ckpool.nonce2length = conf / 2;
+		assert(checkblock_try_begin());
+		reply = finalize_declare_check(&pend, &rlen);
+		assert(reply && memmem(reply, rlen, "invalid-coinbase-tx", 19));
+		free(reply);
+		ckpool.nonce1length = ckpool.nonce2length = 0;
+	}
+
+	/* The same shape paying the pool for real is accepted */
+	prefix[41] = 4 + conf;
+	p = suffix;
+	memset(p, 0xff, 4);
+	p += 4;
+	*p++ = 1;
+	p = put_output(p, 5000000000ULL, pool, sizeof(pool));
+	memset(p, 0, 4);
+	p += 4;
+	pend.coinbase_tx_suffix_len = p - suffix;
+	assert(pending_funds_payout(&pend, conf, NULL));
+	/* But not with anything left over */
+	suffix[pend.coinbase_tx_suffix_len++] = 0;
+	assert(!pending_funds_payout(&pend, conf, NULL));
+}
+
 /* New material needs a commitment, which is built without jd_lock, but an
  * identical redeclare reuses the old one, needing none */
 static void check_needs_commit(void)
@@ -532,6 +623,7 @@ int main(void)
 	check_custom_binding();
 	check_pinned_snapshot();
 	check_metadata_pressure();
+	check_payout_extranonce();
 	check_needs_commit();
 	check_coalesce();
 	check_provide_missing();

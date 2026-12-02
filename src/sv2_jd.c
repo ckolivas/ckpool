@@ -181,6 +181,10 @@ struct sv2_jd_pending {
 	uint16_t *missing;
 	uint16_t missing_count;
 	bool awaiting_missing;
+	/* The token's payout script, which every coinbase this declare could
+	 * be validated as must fund. None if payout_script_len is 0. */
+	uint8_t payout_script[255];
+	uint8_t payout_script_len;
 };
 
 struct sv2_jd_token {
@@ -224,6 +228,8 @@ struct sv2_jd_token {
 };
 
 /* Forward decls (after struct; used before definition). */
+static bool pending_funds_payout(const struct sv2_jd_pending *pend, uint8_t enonce_len,
+				 bool *parse_ok);
 static void free_token_locked(struct sv2_jd_token *t);
 static void free_tx_snapshot(uint8_t **raws, uint32_t *lens, uint16_t count);
 static void free_jd_pending_fields(struct sv2_jd_pending *p);
@@ -1652,6 +1658,16 @@ static uint8_t *try_coalesce_declare(struct sv2_jd_pending *pend, size_t *replyl
 		mutex_unlock(&jd_lock);
 		return NULL;
 	}
+	mutex_unlock(&jd_lock);
+	/* The cached length was checked against whoever declared it first,
+	 * so check it funds this declare's own payout */
+	if (!pending_funds_payout(pend, enonce_used, NULL))
+		return NULL;
+	mutex_lock(&jd_lock);
+	if (!coalesce_lookup_locked(thash, &enonce_used, now)) {
+		mutex_unlock(&jd_lock);
+		return NULL;
+	}
 	rc = token_accept_declare_locked(pend, enonce_used, NULL);
 	if (rc == TOKEN_NEEDS_COMMIT) {
 		mutex_unlock(&jd_lock);
@@ -1701,7 +1717,7 @@ static uint8_t *finalize_declare_check(struct sv2_jd_pending *pend, size_t *repl
 	unsigned ti;
 	int valid = 0;
 	char reason[256] = "", debug[512] = "";
-	bool any_ipc = false;
+	bool any_ipc = false, unfunded = false;
 	time_t now = time(NULL);
 
 	/* Tip identity for this validation; only coalesce-note if still same after. */
@@ -1746,6 +1762,17 @@ static uint8_t *finalize_declare_check(struct sv2_jd_pending *pend, size_t *repl
 
 	for (ti = 0; ti < enonce_ntry; ti++) {
 		dealloc(block);
+		block = NULL;
+		/* The payout was only checked with the derived length, and a
+		 * different length moves where the outputs start, so the
+		 * coinbase checkBlock might accept could pay someone else */
+		if (!pending_funds_payout(pend, enonce_try[ti], NULL)) {
+			unfunded = true;
+			LOGNOTICE("SV2 JD declare client %"PRId64" req=%u coinbase does "
+				  "not fund payout with enonce=%u", pend->client_id,
+				  pend->request_id, enonce_try[ti]);
+			continue;
+		}
 		block = assemble_candidate_block(pend, enonce_try[ti], &blen);
 		if (!block)
 			continue;
@@ -1791,7 +1818,8 @@ static uint8_t *finalize_declare_check(struct sv2_jd_pending *pend, size_t *repl
 
 	if (!block) {
 		checkblock_end();
-		return error_declare(pend->request_id, "block-assemble-failed", replylen);
+		return error_declare(pend->request_id, unfunded ? "invalid-coinbase-tx" :
+				     "block-assemble-failed", replylen);
 	}
 	if (!valid) {
 		const char *code;
@@ -1911,6 +1939,9 @@ static uint8_t *session_accept_declare_skip_check(struct sv2_jd_pending *pend,
 					pend->coinbase_tx_prefix_len,
 					&enonce_used))
 		enonce_used = SV2_JD_DEFAULT_ENONCE_LEN;
+	/* Exactly as the reconstructed coinbase will be */
+	if (!pending_funds_payout(pend, enonce_used, NULL))
+		return error_declare(pend->request_id, "invalid-coinbase-tx", replylen);
 
 	ensure_lock();
 	mutex_lock(&jd_lock);
@@ -2241,18 +2272,17 @@ static bool coinbase_tx_funds_payout(const uint8_t *tx, size_t len,
 		witness = true;
 		p += 2;
 	}
-	if (!sv2_read_compact_size(&p, end, &nin) || nin > 100000)
+	/* A coinbase has exactly one input */
+	if (!sv2_read_compact_size(&p, end, &nin) || nin != 1)
 		return false;
-	for (i = 0; i < nin; i++) {
-		if (!sv2_have_bytes(p, end, 36))
-			return false;
-		p += 36;
-		if (!sv2_read_compact_size(&p, end, &n) || n > UINT64_MAX - 4 ||
-		    !sv2_have_bytes(p, end, n + 4))
-			return false;
-		p += n + 4;
-	}
-	if (!sv2_read_compact_size(&p, end, &nout) || nout > 100000)
+	if (!sv2_have_bytes(p, end, 36))
+		return false;
+	p += 36;
+	if (!sv2_read_compact_size(&p, end, &n) || n > UINT64_MAX - 4 ||
+	    !sv2_have_bytes(p, end, n + 4))
+		return false;
+	p += n + 4;
+	if (!sv2_read_compact_size(&p, end, &nout) || nout < 1 || nout > 100000)
 		return false;
 	for (i = 0; i < nout; i++) {
 		if (!sv2_have_bytes(p, end, 8))
@@ -2268,10 +2298,51 @@ static bool coinbase_tx_funds_payout(const uint8_t *tx, size_t len,
 				      &payout_value, &other_value);
 		p += n;
 	}
-	(void)witness;
+	/* The whole transaction must be accounted for, so bytes this parse
+	 * skips can't be read differently by another, such as with a
+	 * different extranonce length */
+	if (witness) {
+		uint64_t nitems;
+
+		if (!sv2_read_compact_size(&p, end, &nitems) || nitems > 100000)
+			return false;
+		for (i = 0; i < nitems; i++) {
+			if (!sv2_read_compact_size(&p, end, &n) || !sv2_have_bytes(p, end, n))
+				return false;
+			p += n;
+		}
+	}
+	if (!sv2_have_bytes(p, end, 4) || p + 4 != end)
+		return false;
 	if (parse_ok)
 		*parse_ok = true;
 	return payout_rule_ok(payout_value, other_value);
+}
+
+/*
+ * Does the coinbase this declare would have with an extranonce of enonce_len
+ * zero bytes fund its payout script? True if it has none to fund.
+ */
+static bool pending_funds_payout(const struct sv2_jd_pending *pend, uint8_t enonce_len,
+				 bool *parse_ok)
+{
+	size_t cb_len;
+	uint8_t *cb;
+	bool funded;
+
+	if (parse_ok)
+		*parse_ok = true;
+	if (!pend->payout_script_len)
+		return true;
+	cb_len = (size_t)pend->coinbase_tx_prefix_len + enonce_len + pend->coinbase_tx_suffix_len;
+	cb = ckzalloc(cb_len);
+	memcpy(cb, pend->coinbase_tx_prefix, pend->coinbase_tx_prefix_len);
+	memcpy(cb + pend->coinbase_tx_prefix_len + enonce_len, pend->coinbase_tx_suffix,
+	       pend->coinbase_tx_suffix_len);
+	funded = coinbase_tx_funds_payout(cb, cb_len, pend->payout_script,
+					  pend->payout_script_len, parse_ok);
+	dealloc(cb);
+	return funded;
 }
 
 /* Store Allocate first-output script on token (caller holds jd_lock). */
@@ -2680,6 +2751,8 @@ static uint8_t *handle_declare(struct sv2_jd_client *c, const uint8_t *payload,
 	uint16_t nmiss = 0;
 	uint32_t req_id = 0;
 	uint8_t pbuf[65536];
+	uint8_t payout_script[255];
+	uint8_t payout_script_len = 0;
 	size_t plen = 0;
 
 	memset(&decl, 0, sizeof(decl));
@@ -2753,12 +2826,13 @@ static uint8_t *handle_declare(struct sv2_jd_client *c, const uint8_t *payload,
 		uint8_t *cb = NULL;
 		size_t cb_len = 0;
 		bool funded = false;
-		uint8_t *script;
+		uint8_t *script = payout_script;
 		uint8_t script_len = tok->payout_script_len;
 
-		/* Copy payout script so we can unlock before parsing coinbase. */
-		script = ckalloc(script_len);
+		/* Copy payout script so we can unlock before parsing coinbase,
+		 * and check it again for any other extranonce length tried. */
 		memcpy(script, tok->payout_script, script_len);
+		payout_script_len = script_len;
 		mutex_unlock(&jd_lock);
 
 		if (!derive_coinbase_enonce_len(decl.coinbase_tx_prefix,
@@ -2780,7 +2854,6 @@ static uint8_t *handle_declare(struct sv2_jd_client *c, const uint8_t *payload,
 							  &parse_ok);
 			dealloc(cb);
 		}
-		dealloc(script);
 		if (!funded) {
 			if (derived && !parse_ok) {
 				/*
@@ -2844,6 +2917,8 @@ static uint8_t *handle_declare(struct sv2_jd_client *c, const uint8_t *payload,
 	pend_local.coinbase_tx_suffix_len = decl.coinbase_tx_suffix_len;
 	pend_local.wtxid_list = decl.wtxid_list;
 	pend_local.wtxid_count = decl.wtxid_count;
+	memcpy(pend_local.payout_script, payout_script, payout_script_len);
+	pend_local.payout_script_len = payout_script_len;
 	decl.coinbase_tx_prefix = NULL;
 	decl.coinbase_tx_suffix = NULL;
 	decl.wtxid_list = NULL;
