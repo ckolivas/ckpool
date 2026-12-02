@@ -109,7 +109,11 @@ struct pass_msg {
 	proxy_instance_t *proxy;
 	connsock_t *cs;
 	char *msg;
+	int64_t len;
 };
+
+/* Most a passthrough may have waiting for its upstream to read */
+#define PASSSEND_MAX_BYTES	(16 << 20)
 
 typedef struct pass_msg pass_msg_t;
 typedef struct cs_msg cs_msg_t;
@@ -204,6 +208,9 @@ struct proxy_instance {
 	pthread_t pth_precv;
 
 	ckmsgq_t *passsends;	// passthrough sends
+	/* Bytes queued on passsends, so an upstream that stops reading can't
+	 * have it grow without limit */
+	int64_t passsend_bytes;
 
 	char_entry_t *recvd_lines; /* Linked list of unprocessed messages */
 
@@ -1203,12 +1210,26 @@ out:
 
 static void clear_notify(notify_instance_t *ni);
 
+/* Clear a list of removed notifies, chained by hh.next. Not under
+ * notify_lock, as releasing a template can wait on the mining IPC. */
+static void clear_notifies(notify_instance_t *dead)
+{
+	while (dead) {
+		notify_instance_t *ni = dead;
+
+		dead = (notify_instance_t *)ni->hh.next;
+		clear_notify(ni);
+	}
+}
+
 /* Give ni its id and add it. They're aged after 10 minutes, but an upstream
  * sending notify after notify could make any number meanwhile, so drop the
  * oldest beyond as many as any upstream sends. Only ever found under
  * notify_lock. */
 static void add_notify(gdata_t *gdata, notify_instance_t *ni)
 {
+	notify_instance_t *dead = NULL;
+
 	mutex_lock(&gdata->notify_lock);
 	ni->id64 = gdata->proxy_notify_id++;
 	HASH_ADD_I64(gdata->notify_instances, id64, ni);
@@ -1216,9 +1237,30 @@ static void add_notify(gdata_t *gdata, notify_instance_t *ni)
 		notify_instance_t *oldest = gdata->notify_instances;
 
 		HASH_DEL(gdata->notify_instances, oldest);
-		clear_notify(oldest);
+		oldest->hh.next = dead;
+		dead = oldest;
 	}
 	mutex_unlock(&gdata->notify_lock);
+	clear_notifies(dead);
+}
+
+/* Remove notifies older than 10 minutes, keeping at least the last few */
+static void age_notifies(gdata_t *gdata, const time_t now)
+{
+	notify_instance_t *ni, *tmp, *dead = NULL;
+
+	mutex_lock(&gdata->notify_lock);
+	HASH_ITER(hh, gdata->notify_instances, ni, tmp) {
+		if (HASH_COUNT(gdata->notify_instances) < 3)
+			break;
+		if (ni->notify_time < now - 600) {
+			HASH_DEL(gdata->notify_instances, ni);
+			ni->hh.next = dead;
+			dead = ni;
+		}
+	}
+	mutex_unlock(&gdata->notify_lock);
+	clear_notifies(dead);
 }
 
 static bool parse_notify(proxy_instance_t *proxi, yyjson_val *val)
@@ -2639,6 +2681,7 @@ static void passthrough_send(pass_msg_t *pm)
 		reconnect_generator();
 	}
 out:
+	__atomic_sub_fetch(&proxy->passsend_bytes, pm->len, __ATOMIC_RELAXED);
 	free(pm->msg);
 	free(pm);
 }
@@ -2650,6 +2693,23 @@ static void passthrough_add_send(proxy_instance_t *proxy, char *msg)
 	pm->proxy = proxy;
 	pm->cs = &proxy->cs;
 	pm->msg = msg;
+	pm->len = strlen(msg);
+	if (unlikely(__atomic_add_fetch(&proxy->passsend_bytes, pm->len, __ATOMIC_RELAXED) >
+		     PASSSEND_MAX_BYTES)) {
+		/* It's stopped reading, so drop it to reconnect, as the
+		 * clients whose messages are lost will need anyway */
+		__atomic_sub_fetch(&proxy->passsend_bytes, pm->len, __ATOMIC_RELAXED);
+		if (proxy->alive) {
+			LOGWARNING("Passthrough upstream %d has %d MiB unsent, reconnecting",
+				   proxy->id, PASSSEND_MAX_BYTES >> 20);
+			proxy->alive = false;
+			shutdown(proxy->cs.fd, SHUT_RDWR);
+			reconnect_generator();
+		}
+		free(msg);
+		free(pm);
+		return;
+	}
 	ckmsgq_add(proxy->passsends, pm);
 }
 
@@ -2978,6 +3038,7 @@ static void sv2_proxy_job_clear(struct sv2_proxy_job *job)
  * are torn down under send_lock, the lock other threads use them under. */
 static void sv2_proxy_reset(proxy_instance_t *proxi)
 {
+	struct sv2_jdc_template *tmpls[SV2_PROXY_JOBS + 1];
 	struct sv2_proxy *sp = proxi->sv2p;
 	struct sv2_pending_share *ps, *tmp;
 	int i;
@@ -2996,9 +3057,16 @@ static void sv2_proxy_reset(proxy_instance_t *proxi)
 	mutex_lock(&sp->send_lock);
 	if (sp->noise)
 		sv2_noise_session_free(sp->noise);
-	for (i = 0; i < SV2_PROXY_JOBS; i++)
+	/* Their templates are released after unlocking, as that can wait on
+	 * the mining IPC */
+	for (i = 0; i < SV2_PROXY_JOBS; i++) {
+		tmpls[i] = sp->jobs[i].tmpl;
+		sp->jobs[i].tmpl = NULL;
 		sv2_proxy_job_clear(&sp->jobs[i]);
+	}
 	/* A staged custom job dies with the channel it was built for. */
+	tmpls[i] = sp->custom_stage.tmpl;
+	sp->custom_stage.tmpl = NULL;
 	sv2_proxy_job_clear(&sp->custom_stage);
 	HASH_ITER(hh, sp->pending, ps, tmp) {
 		HASH_DEL(sp->pending, ps);
@@ -3008,6 +3076,8 @@ static void sv2_proxy_reset(proxy_instance_t *proxi)
 	memset((char *)sp + SV2_PROXY_STATE_OFS, 0, sizeof(*sp) - SV2_PROXY_STATE_OFS);
 	sp->layout_gen++;
 	mutex_unlock(&sp->send_lock);
+	for (i = 0; i <= SV2_PROXY_JOBS; i++)
+		sv2_jdc_template_put(tmpls[i]);
 }
 
 /* Encrypt and send one plaintext SV2 message on the connection. The outbound
@@ -3503,7 +3573,7 @@ bool sv2_proxy_set_custom_job(const struct sv2_jdc_custom_job *cj)
 	gdata_t *gdata = ckpool.gdata;
 	struct sv2_set_custom_mining_job req;
 	struct sv2_jdc_template *t;
-	struct sv2_proxy_job stage;
+	struct sv2_proxy_job stage, replaced;
 	proxy_instance_t *proxi;
 	struct sv2_proxy *sp;
 	uint16_t eplen, hole, ext_size, pad_len;
@@ -3633,12 +3703,15 @@ bool sv2_proxy_set_custom_job(const struct sv2_jdc_custom_job *cj)
 			  proxi->id, sp->custom_request_id,
 			  (int)(now - sp->custom_sent));
 	}
-	sv2_proxy_job_clear(&sp->custom_stage);
+	/* Cleared after unlocking, as releasing its template can wait on
+	 * the mining IPC */
+	replaced = sp->custom_stage;
 	sp->custom_stage = stage;
 	sp->custom_pending = true;
 	sp->custom_request_id = request_id = ++sp->next_request_id;
 	sp->custom_sent = now;
 	mutex_unlock(&sp->send_lock);
+	sv2_proxy_job_clear(&replaced);
 	memset(&stage, 0, sizeof(stage));	/* the stage owns it now */
 
 	req.request_id = request_id;
@@ -4948,7 +5021,6 @@ static void *proxy_recv(void *arg)
 	while (42) {
 		bool message = false, hup = false;
 		share_msg_t *share, *tmpshare;
-		notify_instance_t *ni, *tmp;
 		/* Initialised: the timeout/error branch below reaches the drain
 		 * loop's read_socket_line without otherwise setting it, and a
 		 * HUP arriving without EPOLLIN skips the assignment at EPOLLIN
@@ -4980,16 +5052,7 @@ static void *proxy_recv(void *arg)
 		now = time(NULL);
 
 		/* Age old notifications older than 10 mins old */
-		mutex_lock(&gdata->notify_lock);
-		HASH_ITER(hh, gdata->notify_instances, ni, tmp) {
-			if (HASH_COUNT(gdata->notify_instances) < 3)
-				break;
-			if (ni->notify_time < now - 600) {
-				HASH_DEL(gdata->notify_instances, ni);
-				clear_notify(ni);
-			}
-		}
-		mutex_unlock(&gdata->notify_lock);
+		age_notifies(gdata, now);
 
 		/* Similary with shares older than 2 mins without response */
 		mutex_lock(&gdata->share_lock);
@@ -5150,7 +5213,6 @@ static void *userproxy_recv(void __maybe_unused *arg)
 		proxy_instance_t *proxy, *tmpproxy;
 		bool message = false, hup = false;
 		share_msg_t *share, *tmpshare;
-		notify_instance_t *ni, *tmp;
 		connsock_t *cs;
 		float timeout;
 		time_t now;
@@ -5180,16 +5242,7 @@ static void *userproxy_recv(void __maybe_unused *arg)
 
 		now = time(NULL);
 
-		mutex_lock(&gdata->notify_lock);
-		HASH_ITER(hh, gdata->notify_instances, ni, tmp) {
-			if (HASH_COUNT(gdata->notify_instances) < 3)
-				break;
-			if (ni->notify_time < now - 600) {
-				HASH_DEL(gdata->notify_instances, ni);
-				clear_notify(ni);
-			}
-		}
-		mutex_unlock(&gdata->notify_lock);
+		age_notifies(gdata, now);
 
 		/* Similary with shares older than 2 mins without response */
 		mutex_lock(&gdata->share_lock);
