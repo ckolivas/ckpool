@@ -15,18 +15,23 @@ void logmsg(int __maybe_unused loglevel, const char __maybe_unused *fmt, ...)
 {
 }
 
-/* A session that has passed checkBlock never needs these */
+/* Declares queued for checkBlock are kept here to look at */
+static ckmsgq_t validate_q;
+static void *queued_validation;
+
 ckmsgq_t *create_ckmsgqs(const char __maybe_unused *name, const void __maybe_unused *func,
 			 const int __maybe_unused count)
 {
-	abort();
+	return &validate_q;
 }
 
-bool _ckmsgq_add(ckmsgq_t __maybe_unused *ckmsgq, void __maybe_unused *data,
-		 bool __maybe_unused head, const char __maybe_unused *file,
-		 const char __maybe_unused *func, const int __maybe_unused line)
+bool _ckmsgq_add(ckmsgq_t *ckmsgq, void *data, bool __maybe_unused head,
+		 const char __maybe_unused *file, const char __maybe_unused *func,
+		 const int __maybe_unused line)
 {
-	abort();
+	assert(ckmsgq == &validate_q && !queued_validation);
+	queued_validation = data;
+	return true;
 }
 
 int mining_ipc_service_ready(mining_ipc_service __maybe_unused *svc)
@@ -486,8 +491,41 @@ static void check_coalesce(void)
 	sv2_jd_drop_client(6);
 }
 
+/* A session that has passed checkBlock may skip it for later templates in
+ * solo mode only, as a shared pool pays for shares on any template */
+static void check_shared_validation(void)
+{
+	struct sv2_jd_client *c = client_get(88, true);
+	struct sv2_jd_pending p, *queued;
+	uint8_t *reply;
+	size_t rlen = 0;
+
+	c->setup_ok = c->full_template = c->checkblock_ok = true;
+	ckpool.btcsolo = false;
+	p = pending_for(allocate_token(88), 400);
+	reply = start_declare_validation(&p, &rlen);
+	assert(!reply && !rlen && queued_validation);
+	queued = queued_validation;
+	queued_validation = NULL;
+	free_jd_pending_fields(queued);
+	dealloc(queued);
+	checkblock_end();
+	free_jd_pending_fields(&p);
+
+	ckpool.btcsolo = true;
+	p = pending_for(allocate_token(88), 401);
+	reply = start_declare_validation(&p, &rlen);
+	assert(reply && rlen && reply[2] == SV2_MSG_DECLARE_MINING_JOB_SUCCESS &&
+	       !queued_validation);
+	free(reply);
+	free_jd_pending_fields(&p);
+	ckpool.btcsolo = false;
+	client_put(c);
+	sv2_jd_drop_client(88);
+}
+
 /* Provided transactions are hashed, matched and cached without jd_lock, then
- * a session that has passed checkBlock accepts the declare */
+ * a solo session that has passed checkBlock accepts the declare */
 static void check_provide_missing(void)
 {
 	struct sv2_provide_missing_transactions_success ok = {0};
@@ -499,6 +537,7 @@ static void check_provide_missing(void)
 
 	memset(tx, 0x5a, sizeof(tx));
 	gen_hash(tx, wtxid, sizeof(tx));
+	ckpool.btcsolo = true;
 	c = client_get(77, true);
 	c->setup_ok = c->full_template = c->checkblock_ok = true;
 	p = pending_for(allocate_token(77), 300);
@@ -532,6 +571,7 @@ static void check_provide_missing(void)
 	dealloc(payload);
 	client_put(c);
 	sv2_jd_drop_client(77);
+	ckpool.btcsolo = false;
 }
 
 int main(void)
@@ -655,6 +695,7 @@ int main(void)
 	check_needs_commit();
 	check_coalesce();
 	check_provide_missing();
+	check_shared_validation();
 	check_token_lists();
 	{
 		struct sv2_jd_client c = {0};

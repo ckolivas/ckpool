@@ -1963,15 +1963,19 @@ static uint8_t *session_accept_declare_skip_check(struct sv2_jd_pending *pend,
 /*
  * Start validation for a declare that has all txs.
  *
- * Shared pool and solo:
+ * Solo:
  *   First successful checkBlock on this JD TCP session self-tests the client's
  *   JDC/template stack. Further declares on the same session skip checkBlock;
- *   every declare still enforces our local payout rule (shared: 100% spendable
- *   to pool script; solo: miner script funded, other outs OK). Amount/fees
- *   are not re-checked at the node.
- *   Invalid later templates risk hashrate only; submit fails closed.
- *   Reconnect → new session → one new full check. Tip change does not clear
- *   the session flag (coalesce cache is tip-scoped separately).
+ *   every declare still enforces our local payout rule (miner script funded,
+ *   other outs OK). Amount/fees are not re-checked at the node.
+ *   Invalid later templates only waste the miner's own hashrate; submit
+ *   fails closed. Reconnect → new session → one new full check. Tip change
+ *   does not clear the session flag (coalesce cache is tip-scoped separately).
+ *
+ * Shared pool:
+ *   Every template not already validated on this tip passes checkBlock, as
+ *   shares on it are credited whether or not it could ever make a valid
+ *   block, so the pool would pay for work that can't earn anything.
  *
  * Coalesce may complete synchronously. Otherwise checkBlock is queued and
  * *replylen stays 0 (reply later via connector_sv2_send_plain). On queue
@@ -1990,7 +1994,7 @@ static uint8_t *start_declare_validation(struct sv2_jd_pending *pend_src,
 	ensure_lock();
 	mutex_lock(&jd_lock);
 	HASH_FIND_I64(jd_clients, &pend_src->client_id, c);
-	if (c && c->checkblock_ok)
+	if (ckpool.btcsolo && c && c->checkblock_ok)
 		session_skip = true;
 	mutex_unlock(&jd_lock);
 	if (session_skip)
