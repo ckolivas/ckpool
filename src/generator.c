@@ -3013,11 +3013,16 @@ static bool sv2_rx_append(struct sv2_proxy *sp, const uint8_t *data, size_t n)
 	if (sp->rx_len + n > sp->rx_cap) {
 		size_t ncap = sp->rx_cap ? sp->rx_cap : 8192;
 
+		/* Mining frames are bounded far below the U24 payload ceiling,
+		 * so bound the reassembly the same way connector's are */
+		const size_t max = sv2_rx_max_for_payload(SV2_MAX_MINING_PAYLOAD);
+
+		if (sp->rx_len + n > max)
+			return false;
 		while (ncap < sp->rx_len + n)
 			ncap *= 2;
-		/* Bound a single connection's rx at 2× the U24 payload ceiling. */
-		if (ncap > (size_t)SV2_MAX_PAYLOAD * 2)
-			return false;
+		if (ncap > max)
+			ncap = max;
 		sp->rx = ckrealloc(sp->rx, ncap);
 		sp->rx_cap = ncap;
 	}
@@ -3039,6 +3044,11 @@ static int sv2_rx_next(struct sv2_proxy *sp, uint8_t **plain, size_t *plainlen)
 	if (rc == 0) {
 		memmove(sp->rx, sp->rx + consumed, sp->rx_len - consumed);
 		sp->rx_len -= consumed;
+		/* Release a buffer grown for one large frame once it drains */
+		if (!sp->rx_len && sp->rx_cap > 65536) {
+			dealloc(sp->rx);
+			sp->rx_cap = 0;
+		}
 		return 1;
 	}
 	if (rc == -2)
