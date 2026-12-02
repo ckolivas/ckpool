@@ -31,13 +31,23 @@ detect_distro() {
             PKG_MANAGER="apt"
             INSTALL_CMD="apt install -y"
             UPDATE_CMD="apt update"
-            PACKAGES="build-essential git autoconf automake libtool pkg-config yasm libzmq3-dev"
+            # libsodium-dev is required by Stratum V2. No libzmq: ZMQ is only
+            # for bitcoind block notifications, which a proxy never uses.
+            PACKAGES="build-essential git autoconf automake libtool pkg-config yasm libsodium-dev"
             ;;
         *" fedora "*|*" rhel "*|*" centos "*)
             PKG_MANAGER="dnf"
             INSTALL_CMD="dnf install -y"
             UPDATE_CMD="dnf check-update || true"
-            PACKAGES="gcc gcc-c++ make git autoconf automake libtool pkgconf-pkg-config yasm zeromq-devel"
+            # libsodium-devel is required by Stratum V2. No zeromq-devel: ZMQ
+            # is only for bitcoind block notifications, which a proxy never uses.
+            PACKAGES="gcc gcc-c++ make git autoconf automake libtool pkgconf-pkg-config yasm libsodium-devel"
+            # Fedora carries all of these, but RHEL and its rebuilds (rocky,
+            # alma...) only have yasm and libsodium-devel in EPEL, whose -devel
+            # packages may in turn need CRB.
+            if [ "$DISTRO" != "fedora" ]; then
+                REPO_CMD="enable_epel"
+            fi
             ;;
         *)
             echo "Unsupported distribution: $DISTRO. Exiting."
@@ -48,6 +58,20 @@ detect_distro() {
     esac
     if [ "$DISTRO" != "$DISTRO_LIKE" ] && [ -n "$DISTRO_LIKE" ]; then
         echo "Detected $DISTRO, installing $PKG_MANAGER packages for $DISTRO_LIKE."
+    fi
+}
+
+# Enable EPEL and the CRB repository it builds against on RHEL and rebuilds.
+# epel-release is in the rebuilds' own extras repo but not in RHEL's, and it
+# ships the crb helper that knows each distro's name for that repository.
+enable_epel() {
+    if ! rpm -q epel-release >/dev/null 2>&1; then
+        echo "Enabling EPEL for yasm and libsodium-devel..."
+        dnf install -y epel-release || \
+            dnf install -y "https://dl.fedoraproject.org/pub/epel/epel-release-latest-$(rpm -E %rhel).noarch.rpm"
+    fi
+    if command -v crb >/dev/null 2>&1; then
+        crb enable
     fi
 }
 
@@ -156,6 +180,9 @@ else
 fi
 
 detect_distro
+if [ -n "$REPO_CMD" ]; then
+    $REPO_CMD
+fi
 echo "Installing dependencies..."
 eval $UPDATE_CMD
 $INSTALL_CMD $PACKAGES
@@ -164,15 +191,22 @@ $INSTALL_CMD $PACKAGES
 if [ -d "$SRC_DIR/.git" ]; then
     echo "Updating existing ckpool source in $SRC_DIR..."
     git -C "$SRC_DIR" pull
+    # autogen.sh only fetches the bundled secp256k1 on a fresh clone, so bring
+    # it up to the commit the updated source expects.
+    git -C "$SRC_DIR" submodule update --init
 else
     echo "Cloning ckpool into $SRC_DIR..."
     git clone "$GIT_URL" "$SRC_DIR"
 fi
 
 # Build and install
+# autogen.sh fetches the bundled secp256k1 submodule, which SV2 needs for its
+# ellswift/schnorrsig support. --enable-sv2 makes configure fail loudly if the
+# SV2 dependencies are missing rather than silently building a ckproxy that
+# cannot use the SV2 pool urls offered below.
 cd "$SRC_DIR"
 ./autogen.sh
-./configure
+./configure --enable-sv2
 make -j$(nproc)
 make install
 
