@@ -110,11 +110,10 @@
 static void fill_random(uint8_t *buf, size_t len)
 {
 	/* libsodium is linked for SV2 Noise; never fall back to libc random(). */
-	if (sodium_init() < 0) {
-		LOGERR("SV2 JD sodium_init failed — token RNG unavailable");
-		memset(buf, 0, len);
-		return;
-	}
+	/* Tokens must be unguessable, and identical ones would have
+	 * token_fill_unique_locked() look for a new one forever */
+	if (sodium_init() < 0)
+		quit(1, "SV2 JD sodium_init failed, no random tokens");
 	randombytes_buf(buf, len);
 }
 
