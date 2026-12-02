@@ -47,6 +47,9 @@ double sv2_strat_set_instance_diff(int64_t instance_id, double diff);
 void sv2_strat_clear_instance(int64_t instance_id);
 void sv2_strat_close_idle(int64_t instance_id);
 
+/* Whether a connector client has any SV2 channels open. */
+bool sv2_strat_has_channel(int64_t client_id);
+
 /* Connected SV2 mining clients / channels / JD clients as a JSON object
  * line for pool.status. NULL when SV2 is not configured. Caller frees. */
 char *sv2_strat_stats_json(void);

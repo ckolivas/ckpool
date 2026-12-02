@@ -10365,7 +10365,7 @@ static void *statsupdate(void __maybe_unused *arg)
 				 * (no dropidle / test_client), but instance dsps are
 				 * still exposed via getclient(s) — idle-decay like SV1.
 				 */
-				if (client->authorised) {
+				if (client->authorised && !client->dropped) {
 					per_tdiff = tvdiff(&now, &client->last_share);
 					if (per_tdiff > 60) {
 						decay_client(client, 0, &now);

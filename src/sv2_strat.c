@@ -2425,9 +2425,10 @@ static void close_channels(int64_t client_id, uint32_t channel_id)
 	bool group = channel_id == SV2_STANDARD_GROUP_ID ||
 		     channel_id == SV2_EXTENDED_GROUP_ID;
 	struct sv2_channel *ch, *tmp, *dead, **to_free = NULL;
-	int nfree = 0, niids = 0, i;
+	int nfree = 0, niids = 0, nclosed = 0, i;
 	int64_t *iids = NULL;
 	struct sv2_client *c;
+	bool none_left;
 
 	ensure_lock();
 	mutex_lock(&sv2_lock);
@@ -2446,19 +2447,41 @@ static void close_channels(int64_t client_id, uint32_t channel_id)
 			iids[niids++] = ch->instance_id;
 		}
 		channel_unhash_locked(ch);
+		nclosed++;
 		dead = channel_unref_locked(ch);
 		if (dead) {
 			to_free = ckrealloc(to_free, (nfree + 1) * sizeof(*to_free));
 			to_free[nfree++] = dead;
 		}
 	}
+	none_left = nclosed && !c->open_channels;
 	mutex_unlock(&sv2_lock);
+	/* Otherwise a connection left without channels is never reaped */
+	if (none_left)
+		connector_sv2_no_channels(client_id);
 	for (i = 0; i < nfree; i++)
 		channel_finish_free(to_free[i]);
 	dealloc(to_free);
 	for (i = 0; i < niids; i++)
 		stratifier_sv2_close_session(iids[i]);
 	dealloc(iids);
+}
+
+/* Whether this connection has any channels open. A connection whose last
+ * channel closes as it opens another can be told it has none left after the
+ * new one opened, so this settles it before such a connection is reaped. */
+bool sv2_strat_has_channel(int64_t client_id)
+{
+	struct sv2_client *c;
+	bool ret = false;
+
+	ensure_lock();
+	mutex_lock(&sv2_lock);
+	HASH_FIND_I64(sv2_clients, &client_id, c);
+	if (c)
+		ret = c->open_channels != NULL;
+	mutex_unlock(&sv2_lock);
+	return ret;
 }
 
 /* Tell the client the channel of this session is closing, as it has gone

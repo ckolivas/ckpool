@@ -1173,6 +1173,23 @@ static void send_client_bin(cdata_t *cdata, client_instance_t *client,
 	send_client_bin_ref(cdata, client, plain, plainlen);
 }
 
+void connector_sv2_no_channels(int64_t client_id)
+{
+	cdata_t *cdata = ckpool.cdata;
+	client_instance_t *client;
+
+	if (!cdata)
+		return;
+	/* Given as long to open another as after SetupConnection */
+	ck_wlock(&cdata->lock);
+	HASH_FIND_I64(cdata->clients, &client_id, client);
+	if (client && client->sv2 && !client->sv2_jd && client->sv2_has_channel) {
+		client->sv2_has_channel = false;
+		client->sv2_setup_time = time(NULL);
+	}
+	ck_wunlock(&cdata->lock);
+}
+
 void connector_sv2_send_plain(int64_t client_id, uint8_t *plain, size_t plainlen)
 {
 	cdata_t *cdata = ckpool.cdata;
@@ -1563,6 +1580,19 @@ static void reap_idle_clients(cdata_t *cdata)
 		if (unlikely(!client))
 			continue;
 		int fd = -1;
+
+#ifdef HAVE_SV2
+		/* Its last channel may have been noted as closing after another
+		 * had opened */
+		if (client->sv2 && !client->sv2_jd && !ckpool.passthrough &&
+		    sv2_strat_has_channel(client->id)) {
+			ck_wlock(&cdata->lock);
+			client->sv2_has_channel = true;
+			ck_wunlock(&cdata->lock);
+			dec_instance_ref(cdata, client);
+			continue;
+		}
+#endif
 
 		/* The final phase check and invalidation are one atomic operation
 		 * against event-worker progress updates. */

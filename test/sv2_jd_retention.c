@@ -56,6 +56,10 @@ void connector_sv2_send_plain(int64_t __maybe_unused client_id, uint8_t *plain,
 	free(plain);
 }
 
+void connector_sv2_no_channels(int64_t __maybe_unused client_id)
+{
+}
+
 int stratifier_sv2_tip_height(void)
 {
 	return 0;

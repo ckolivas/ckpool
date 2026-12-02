@@ -26,6 +26,9 @@ void *connector(void *arg);
 /* Queue a plaintext SV2 frame (header+payload) to client_id. Noise encrypt
  * runs on the connector sender-shard thread only. Takes ownership of plain. */
 void connector_sv2_send_plain(int64_t client_id, uint8_t *plain, size_t plainlen);
+/* client_id's last SV2 channel has closed, so it has to open another or be
+ * reaped as a connection that never opened one. */
+void connector_sv2_no_channels(int64_t client_id);
 #endif
 
 #endif /* CONNECTOR_H */

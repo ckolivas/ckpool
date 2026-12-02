@@ -55,7 +55,14 @@ void logmsg(int __maybe_unused loglevel, const char __maybe_unused *fmt, ...)
 
 static uint32_t ack_last_seq, ack_count;
 static struct sv2_close_channel closed;
-static unsigned int close_count, set_targets;
+static unsigned int close_count, set_targets, no_channels;
+
+void connector_sv2_no_channels(int64_t client_id)
+{
+	require(client_id == expected_client, "no channels noted for the wrong connection");
+	require(!sv2_lock_held(), "no channels noted under sv2_lock");
+	no_channels++;
+}
 
 void connector_sv2_send_plain(int64_t client_id, uint8_t *plain, size_t plainlen)
 {
@@ -803,17 +810,26 @@ static void check_close_idle(void)
 	require(sv2_strat_set_instance_diff(instance, 54321) == 54321 && set_targets == 1,
 		"a new difficulty still sends SetTarget");
 	channel_put(idle);
-	close_count = 0;
+	close_count = no_channels = 0;
 	expected_client = 1;
 	sv2_strat_close_idle(instance);
 	require(close_count == 1 && closed.channel_id == SV2_FIRST_CHANNEL_ID &&
 		!strcmp(closed.reason_code, "idle"), "CloseChannel sent for the idle channel");
 	require(!channel_find_ref(1, SV2_FIRST_CHANNEL_ID) && HASH_COUNT(sv2_channels) == 1 &&
 		busy->instance_id, "only the idle channel closed");
+	require(!no_channels && sv2_strat_has_channel(1), "a channel is still open");
 	check_indexes();
 	sv2_strat_close_idle(instance);
 	require(close_count == 1, "closing it again does nothing");
+	/* Closing the last leaves the connection to be reaped if it opens no
+	 * more */
+	sv2_strat_close_idle(busy->instance_id);
+	require(close_count == 2 && no_channels == 1 && !sv2_strat_has_channel(1),
+		"last channel closed");
 	channel_put(busy);
+	sv2_strat_close_idle(instance);
+	require(no_channels == 1, "nothing more to close");
+	require(!sv2_strat_has_channel(2), "unknown connection has no channels");
 	sv2_strat_drop_all();
 	require_nothing_used();
 }
@@ -1196,14 +1212,22 @@ static void check_close_group(void)
 	check_connection(1, false);
 	require(count_channels(1, true) == 4 && count_channels(1, false) == 4 &&
 		sessions == 8, "four channels of each kind open");
+	no_channels = 0;
 	send_close(SV2_FIRST_CHANNEL_ID);
 	require(count_channels(1, true) + count_channels(1, false) == 7 && sessions == 7,
 		"single channel close");
 	send_close(SV2_STANDARD_GROUP_ID);
 	require(!count_channels(1, true) && count_channels(1, false) >= 3,
 		"standard group closed, extended untouched");
+	require(!no_channels, "channels still open");
 	send_close(SV2_EXTENDED_GROUP_ID);
 	require(!count_channels(1, false) && !sessions, "extended group closed");
+	require(no_channels == 1, "no channels left");
+	/* A close that closes nothing mustn't renew a connection's time to
+	 * open a channel */
+	send_close(SV2_EXTENDED_GROUP_ID);
+	send_close(SV2_FIRST_CHANNEL_ID);
+	require(no_channels == 1, "empty closes change nothing");
 	sv2_strat_drop_all();
 }
 
