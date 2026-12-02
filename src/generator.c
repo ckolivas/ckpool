@@ -4659,8 +4659,9 @@ static bool proxy_alive(proxy_instance_t *proxi, connsock_t *cs,
 		send_subscribe(proxi);
 	if (!auth_stratum(cs, proxi)) {
 		if (!pinging) {
-			LOGWARNING("Failed initial authorise to %s:%s with %s:%s !",
-				   cs->url, cs->port, proxi->auth, proxi->pass);
+			/* Never the password, as logs get shared */
+			LOGWARNING("Failed initial authorise to %s:%s as %s !",
+				   cs->url, cs->port, proxi->auth);
 		}
 		parent->auth_status = STATUS_FAIL;
 		proxy_backoff(parent);
