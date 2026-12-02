@@ -282,6 +282,15 @@ static struct sv2_jd_token *client_tokens_locked(int64_t client_id)
 	return ct ? ct->head : NULL;
 }
 
+/* Caller holds jd_lock. Whether client_id is still connected. */
+static bool client_id_live_locked(int64_t client_id)
+{
+	struct sv2_jd_client *c;
+
+	HASH_FIND_I64(jd_clients, &client_id, c);
+	return c != NULL;
+}
+
 /* Caller holds jd_lock. The address client_id connected from, as a source
  * of tokens, if it has any. */
 static struct jd_source *client_source_locked(int64_t client_id, bool create)
@@ -1533,6 +1542,12 @@ static int token_accept_declare_locked(struct sv2_jd_pending *pend,
 	expire_tokens_due_locked(time(NULL));
 	parent = find_token_locked(pend->token, pend->token_len);
 	if (!parent || parent->client_id != pend->client_id)
+		return 1;
+	/* Checking a declare releases jd_lock, and its client may have gone
+	 * meanwhile. Its tokens went with it, but for those mining that are
+	 * kept till they stop, and any it got now would be kept for good
+	 * as its latest, charged to no address. */
+	if (parent->orphaned || !client_id_live_locked(pend->client_id))
 		return 1;
 	/* An identical redeclare on the token already owning this immutable
 	 * reconstruction snapshot needs no new generation. The parent's enonce

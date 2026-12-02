@@ -74,9 +74,26 @@ bool stratifier_sv2_tip_for_jd(uint32_t __maybe_unused *version_out,
 	return false;
 }
 
+/* Tokens are only allocated to a connected client. Called with or without
+ * jd_lock, as the test has no other threads. */
+static void connect_client(int64_t client_id)
+{
+	struct sv2_jd_client *c;
+
+	HASH_FIND_I64(jd_clients, &client_id, c);
+	if (c)
+		return;
+	c = ckzalloc(sizeof(*c));
+	c->client_id = client_id;
+	c->refs = 1;
+	HASH_ADD_I64(jd_clients, client_id, c);
+}
+
 static struct sv2_jd_token *allocate_token(int64_t client)
 {
 	struct sv2_jd_token *tok = ckzalloc(sizeof(*tok));
+
+	connect_client(client);
 
 	token_fill_unique_locked(tok);
 	tok->client_id = client;
@@ -332,6 +349,32 @@ static void check_metadata_pressure(void)
 	sv2_jd_drop_client(44);
 	sv2_jd_drop_client(45);
 	assert(!jd_tokens && !jd_token_count && !jd_token_snapshot_bytes && !jd_client_tokens);
+}
+
+/* A client gone while its redeclare is checked without jd_lock gets no new
+ * token, as nothing would ever free it */
+static void check_orphaned_redeclare(void)
+{
+	struct sv2_jd_token *tok = declare(allocate_token(46), 1);
+	uint8_t id[SV2_JD_TOKEN_BYTES];
+	struct sv2_jd_pending p;
+	int count;
+
+	memcpy(id, tok->token, sizeof(id));
+	assert(sv2_jd_pin_token(id, sizeof(id)));
+	p = pending_for(tok, 2);
+	mutex_lock(&jd_lock);
+	assert(token_accept_declare_locked(&p, 8, NULL) == TOKEN_NEEDS_COMMIT);
+	mutex_unlock(&jd_lock);
+	/* Disconnecting while it's checked keeps only the mined on token */
+	count = jd_token_count;
+	sv2_jd_drop_client(46);
+	assert(tok->orphaned && jd_token_count == count);
+	assert(accept_declare(&p, 8) == 1);
+	assert(jd_token_count == count);
+	free_jd_pending_fields(&p);
+	sv2_jd_unpin_token(id, sizeof(id));
+	assert(jd_token_count == count - 1);
 }
 
 static uint8_t *put_output(uint8_t *p, uint64_t value, const uint8_t *script, uint8_t len)
@@ -819,6 +862,7 @@ int main(void)
 	check_custom_binding();
 	check_pinned_snapshot();
 	check_metadata_pressure();
+	check_orphaned_redeclare();
 	check_payout_extranonce();
 	check_output_overflow();
 	check_needs_commit();
