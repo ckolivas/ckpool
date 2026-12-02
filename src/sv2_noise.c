@@ -243,6 +243,8 @@ static void hmac_sha256(const uint8_t *key, size_t keylen,
 	crypto_auth_hmacsha256_init(&st, key, keylen);
 	crypto_auth_hmacsha256_update(&st, data, datalen);
 	crypto_auth_hmacsha256_final(&st, out);
+	/* Holds the key padded */
+	sodium_memzero(&st, sizeof(st));
 }
 
 static void hkdf_sha256(const uint8_t chaining_key[32], const uint8_t *ikm, size_t ikm_len,
@@ -262,6 +264,7 @@ static void hkdf_sha256(const uint8_t chaining_key[32], const uint8_t *ikm, size
 	hmac_sha256(temp_key, 32, buf, 33, out2);
 
 	sodium_memzero(temp_key, sizeof(temp_key));
+	sodium_memzero(buf, sizeof(buf));
 }
 
 static void mix_hash(uint8_t h[32], const uint8_t *data, size_t len)
@@ -282,6 +285,7 @@ static void mix_key(sv2_noise_session_t *s, const uint8_t *ikm, size_t ikm_len)
 	memcpy(s->ck, ck_new, 32);
 	cs_init_key(&s->cs, temp_k);
 	sodium_memzero(temp_k, sizeof(temp_k));
+	sodium_memzero(ck_new, sizeof(ck_new));
 }
 
 static bool encrypt_and_hash(sv2_noise_session_t *s, const uint8_t *pt, size_t ptlen,
@@ -447,6 +451,7 @@ static bool write_seckey_file(const char *path, const uint8_t sk[32], const char
 	fprintf(f, "# ckpool SV2 Noise %s seckey — keep secret, mode 0600\n",
 		label ? label : "key");
 	fprintf(f, "%s\n", hex);
+	sodium_memzero(hex, sizeof(hex));
 	if (fclose(f)) {
 		LOGERR("SV2 failed writing key file %s", path);
 		return false;
@@ -692,6 +697,7 @@ static bool handshake_act2(sv2_noise_session_t *s, uint8_t **out, size_t *outlen
 	size_t enclen;
 	uint8_t sigmsg[SV2_SIG_NOISE_MSG_LEN];
 	uint8_t k1[32], k2[32];
+	bool ret = false;
 
 	/* e (plaintext 64) */
 	memcpy(p, s->e_ellswift, 64);
@@ -700,26 +706,26 @@ static bool handshake_act2(sv2_noise_session_t *s, uint8_t **out, size_t *outlen
 
 	/* ee: responder is not the handshake initiator (spec 04 §4.4 initiator=false) */
 	if (!ellswift_ecdh(s->secp, s->e_sk, s->e_ellswift, s->re_ellswift, false, shared))
-		return false;
+		goto out;
 	mix_key(s, shared, 32);
 
 	/* s encrypted */
 	if (!encrypt_and_hash(s, s->keys->static_ellswift, 64, enc, &enclen))
-		return false;
+		goto out;
 	memcpy(p, enc, enclen);
 	p += enclen;
 
 	/* es: our static sk, their ephemeral; still responder (initiator=false) */
 	if (!ellswift_ecdh(s->secp, s->keys->static_sk, s->keys->static_ellswift,
 			   s->re_ellswift, false, shared))
-		return false;
+		goto out;
 	mix_key(s, shared, 32);
 
 	/* SIGNATURE_NOISE_MESSAGE */
 	if (!build_signature_noise_message(s->keys, s->secp, sigmsg))
-		return false;
+		goto out;
 	if (!encrypt_and_hash(s, sigmsg, SV2_SIG_NOISE_MSG_LEN, enc, &enclen))
-		return false;
+		goto out;
 	memcpy(p, enc, enclen);
 	p += enclen;
 
@@ -731,16 +737,19 @@ static bool handshake_act2(sv2_noise_session_t *s, uint8_t **out, size_t *outlen
 	sodium_memzero(k1, 32);
 	sodium_memzero(k2, 32);
 	/* Nothing after the split needs what made its keys */
-	sodium_memzero(shared, sizeof(shared));
 	sodium_memzero(s->e_sk, sizeof(s->e_sk));
 	sodium_memzero(s->ck, sizeof(s->ck));
+	sodium_memzero(&s->cs, sizeof(s->cs));
 
 	s->handshake_done = true;
 	*outlen = (size_t)(p - buf);
 	*out = ckalloc(*outlen);
 	memcpy(*out, buf, *outlen);
 	LOGDEBUG("SV2 Noise handshake act2 complete (%zu bytes)", *outlen);
-	return true;
+	ret = true;
+out:
+	sodium_memzero(shared, sizeof(shared));
+	return ret;
 }
 
 bool sv2_noise_handshake_read(sv2_noise_session_t *s, const uint8_t *in, size_t inlen,
@@ -877,6 +886,7 @@ bool sv2_noise_client_act2(sv2_noise_session_t *s, const uint8_t *in, size_t inl
 	size_t ptlen = 0;
 	uint8_t k1[32], k2[32];
 	const uint8_t *p = in;
+	bool ret = false;
 
 	if (!s || !s->initiator || !s->got_e || s->handshake_done || !in)
 		return false;
@@ -891,28 +901,26 @@ bool sv2_noise_client_act2(sv2_noise_session_t *s, const uint8_t *in, size_t inl
 
 	/* ee: our ephemeral sk, their ephemeral; initiator=true */
 	if (!ellswift_ecdh(s->secp, s->e_sk, s->e_ellswift, s->re_ellswift, true, shared))
-		return false;
+		goto out;
 	mix_key(s, shared, 32);
 
 	/* decrypt server static (64 + MAC) into rs_ellswift */
 	if (!decrypt_and_hash(s, p, 64 + SV2_NOISE_MAC_LEN, pt, &ptlen) || ptlen != 64)
-		return false;
+		goto out;
 	memcpy(s->rs_ellswift, pt, 64);
 	p += 64 + SV2_NOISE_MAC_LEN;
 
 	/* es: our ephemeral sk, their static; initiator=true */
 	if (!ellswift_ecdh(s->secp, s->e_sk, s->e_ellswift, s->rs_ellswift, true, shared))
-		return false;
+		goto out;
 	mix_key(s, shared, 32);
 
 	/* decrypt SIGNATURE_NOISE_MESSAGE (74 + MAC) and verify the certificate */
 	if (!decrypt_and_hash(s, p, SV2_SIG_NOISE_MSG_LEN + SV2_NOISE_MAC_LEN, pt, &ptlen) ||
 	    ptlen != SV2_SIG_NOISE_MSG_LEN)
-		return false;
-	if (!client_verify_certificate(s, pt)) {
-		sodium_memzero(shared, sizeof(shared));
-		return false;
-	}
+		goto out;
+	if (!client_verify_certificate(s, pt))
+		goto out;
 
 	/* Split — initiator encrypts with c1, decrypts with c2 */
 	hkdf_sha256(s->ck, NULL, 0, k1, k2);
@@ -921,13 +929,16 @@ bool sv2_noise_client_act2(sv2_noise_session_t *s, const uint8_t *in, size_t inl
 	sodium_memzero(k1, 32);
 	sodium_memzero(k2, 32);
 	/* Nothing after the split needs what made its keys */
-	sodium_memzero(shared, sizeof(shared));
 	sodium_memzero(s->e_sk, sizeof(s->e_sk));
 	sodium_memzero(s->ck, sizeof(s->ck));
+	sodium_memzero(&s->cs, sizeof(s->cs));
 
 	s->handshake_done = true;
 	LOGDEBUG("SV2 Noise client handshake complete, certificate verified");
-	return true;
+	ret = true;
+out:
+	sodium_memzero(shared, sizeof(shared));
+	return ret;
 }
 
 int sv2_noise_decrypt_frame(sv2_noise_session_t *s, const uint8_t *in, size_t inlen,
