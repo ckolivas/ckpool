@@ -922,7 +922,8 @@ static void passthrough_sv2_deliver(cdata_t *cdata, const int64_t id, const char
 	size_t len;
 
 	plain = base642bin(b64, &len);
-	if (unlikely(!plain || len < SV2_FRAME_HEADER_LEN)) {
+	if (unlikely(!plain || len < SV2_FRAME_HEADER_LEN ||
+		     len > SV2_FRAME_HEADER_LEN + SV2_MAX_MINING_PAYLOAD)) {
 		LOGWARNING("Passthrough upstream sent invalid SV2 frame for client %"PRId64, id);
 		dealloc(plain);
 		return;
