@@ -1604,30 +1604,38 @@ static void expire_redirector_shares(cdata_t *cdata)
 	ck_wunlock(&cdata->lock);
 }
 
-/* Waits on fds ready to read on from the list stored in conn_instance and
- * handles the incoming messages */
-#ifdef HAVE_SV2
-/* Once a second, send SV2 share acknowledgements that have waited long enough.
- * This takes sv2_lock, so it has its own thread rather than holding up the
- * receiver. */
-static void *sv2_flusher(void __maybe_unused *arg)
+/* Once a second, reap sockets that never became sessions, expire redirector
+ * shares and send SV2 share acknowledgements that have waited long enough.
+ * Dropping an SV2 client and the acknowledgements take sv2_lock or jd_lock, so
+ * this has its own thread rather than holding up the receiver. */
+static void *housekeeper(void *arg)
 {
+	cdata_t *cdata = (cdata_t *)arg;
+
 	pthread_detach(pthread_self());
-	rename_proc("csv2flush");
+	rename_proc("chousekeep");
 
 	while (!ckpool.stratifier_ready)
 		cksleep_ms(10);
 	while (42) {
 		cksleep_ms(1000);
-		sv2_strat_flush_aged_shares();
+		reap_idle_clients(cdata);
+		if (ckpool.redirector)
+			expire_redirector_shares(cdata);
+#ifdef HAVE_SV2
+		/* Not only with sv2urls: SV2 miners can also arrive through
+		 * passthrough */
+		if (!ckpool.passthrough)
+			sv2_strat_flush_aged_shares();
+#endif
 	}
 	return NULL;
 }
-#endif
 
+/* Waits on fds ready to read on from the list stored in conn_instance and
+ * handles the incoming messages */
 static void *receiver(void *arg)
 {
-	time_t last_reap = time(NULL);
 	cdata_t *cdata = (cdata_t *)arg;
 	struct epoll_event *event = ckzalloc(sizeof(struct epoll_event));
 	uint64_t serverfds, i;
@@ -1659,21 +1667,10 @@ static void *receiver(void *arg)
 
 	while (42) {
 		uint64_t edu64;
-		time_t now_t;
 
 		while (unlikely(!cdata->accept))
 			cksleep_ms(10);
 		ret = epoll_wait(epfd, event, 1, 1000);
-		/* The epoll timeout gives us a roughly once per second tick to
-		 * sweep idle sockets on without a dedicated thread. Rate limit
-		 * it since a busy pool returns from epoll_wait immediately. */
-		now_t = time(NULL);
-		if (now_t != last_reap) {
-			last_reap = now_t;
-			reap_idle_clients(cdata);
-			if (ckpool.redirector)
-				expire_redirector_shares(cdata);
-		}
 		if (unlikely(ret < 1)) {
 			if (unlikely(ret == -1 && errno != EINTR)) {
 				LOGEMERG("FATAL: Failed to epoll_wait in receiver: %s",
@@ -2794,14 +2791,11 @@ void *connector(void *arg)
 	}
 	cdata->cevents = create_ckmsgqs("cevent", &client_event_processor, threads);
 	create_pthread(&cdata->pth_receiver, receiver, cdata);
-#ifdef HAVE_SV2
-	/* Not only with sv2urls: SV2 miners can also arrive through passthrough */
-	if (!ckpool.passthrough) {
+	{
 		pthread_t pth;
 
-		create_pthread(&pth, sv2_flusher, NULL);
+		create_pthread(&pth, housekeeper, cdata);
 	}
-#endif
 	cdata->start_time = time(NULL);
 
 	ckpool.connector_ready = true;
