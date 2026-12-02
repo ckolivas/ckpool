@@ -4654,6 +4654,7 @@ static void block_solve(yyjson_mut_doc *doc)
 	free(msg);
 
 	free(workername);
+	free(protocol);
 
 	block_share_summary(sdata);
 	reset_bestshares(sdata);
@@ -8152,7 +8153,7 @@ static bool parse_submit(stratum_instance_t *client, yyjson_mut_val *params_val,
 		goto out;
 	}
 	ntime = yyjson_mut_get_str(yyjson_mut_arr_get(params_val, 3));
-	if (unlikely(!ntime || !strlen(ntime) || !validhex(ntime))) {
+	if (unlikely(!ntime || strlen(ntime) != 8 || !validhex(ntime))) {
 		err = SE_NO_NTIME;
 		goto out;
 	}

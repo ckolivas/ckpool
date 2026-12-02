@@ -119,6 +119,9 @@ bool sv2_read_str0_255(const uint8_t **p, const uint8_t *end, char *out, size_t 
 		return false;
 	if ((size_t)n + 1 > outsz)
 		return false;
+	/* Or it would be read as a shorter string than the one sent */
+	if (n && memchr(*p, '\0', n))
+		return false;
 	memcpy(out, *p, n);
 	out[n] = '\0';
 	*p += n;

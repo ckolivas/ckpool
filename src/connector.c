@@ -1260,11 +1260,14 @@ retry:
 				client->id, client->fd);
 			return false;
 		}
-		client->buf = realloc(client->buf, round_up_page(client->bufofs + MAX_MSGSIZE + 1));
-		if (unlikely(!client->buf)) {
+		char *newbuf = realloc(client->buf, round_up_page(client->bufofs + MAX_MSGSIZE + 1));
+
+		/* Keeping the old one to be freed with the client */
+		if (unlikely(!newbuf)) {
 			LOGERR("Client id %"PRId64" failed to grow remote recv buffer", client->id);
 			return false;
 		}
+		client->buf = newbuf;
 	}
 	/* This read call is non-blocking since the socket is set to O_NOBLOCK */
 	ret = read(client->fd, client->buf + client->bufofs, MAX_MSGSIZE);
@@ -1295,7 +1298,7 @@ reparse:
 
 	/* Filter out non- or incomplete json */
 	if (unlikely(client->buf[0] != '{' ||
-	    !(sdoc = yyjson_read(client->buf, strlen(client->buf), YYJSON_READ_STOP_WHEN_DONE)))) {
+	    !(sdoc = yyjson_read(client->buf, buflen, YYJSON_READ_STOP_WHEN_DONE)))) {
 		char *buf = strdup("Invalid JSON, disconnecting\n");
 
 		LOGINFO("Client id %"PRId64" sent invalid json message %s", client->id, client->buf);
