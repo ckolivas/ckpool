@@ -1615,6 +1615,13 @@ const char *workername_error(const char *workername)
 		return "Empty username parameter";
 	if (strchr(workername, '/'))
 		return "Invalid character in username";
+	/* Commas separate a user from its password passing it on, and control
+	 * characters have no place in one */
+	for (; *workername; workername++) {
+		if (*workername == ',' || (unsigned char)*workername < 0x20 ||
+		    *workername == 0x7f)
+			return "Invalid character in username";
+	}
 	return NULL;
 }
 

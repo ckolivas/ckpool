@@ -99,6 +99,9 @@ int main(void)
 
 	check_conversions();
 	check_read_timeout();
+	check(!workername_error("bcrt1qaddr.worker 1") && workername_error("user,pass") &&
+	      workername_error("user\nx") && workername_error("user\x7f"),
+	      "worker names");
 
 	/* RFC 4648 test vectors */
 	vector("f", "Zg==");

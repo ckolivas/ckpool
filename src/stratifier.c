@@ -6544,6 +6544,18 @@ static bool parse_authorise(stratum_instance_t *client, yyjson_mut_val *params_v
 		goto out;
 	}
 	client->user_id = user->id;
+	/* A client subscribing with a disconnected session's id, or from its
+	 * address, is put on that session's user's own proxy. Only that user
+	 * may mine on it. Once dropped, its own session brings it back to its
+	 * own user's. */
+	if (ckpool.userproxy && client->proxy && client->proxy->userid &&
+	    client->proxy->userid != user->id) {
+		LOGNOTICE("Client %s %s authorising as user %d on user %d's proxy, dropping",
+			  client->identity, client->address, user->id, client->proxy->userid);
+		*err_doc = yyjson_string("Proxy user mismatch");
+		client->dropped = true;
+		goto out;
+	}
 	ts_realtime(&now);
 	client->start_time = now.tv_sec;
 	/* NOTE workername is NULL prior to this so should not be used in code

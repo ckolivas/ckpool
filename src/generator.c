@@ -5779,19 +5779,23 @@ static void send_subproxystats(gdata_t *gdata, const int sockd)
 
 static void parse_globaluser(gdata_t *gdata, const char *buf)
 {
-	char *url, *username, *pass = strdupa(buf);
-	int userid = -1, proxyid = -1;
+	int userid = -1, proxyid = -1, ofs = 0;
+	char *url, *username, *pass;
 	proxy_instance_t *proxy, *tmp;
 	int64_t clientid = -1;
 	bool found = false;
 
-	sscanf(buf, "%d:%d:%"PRId64":%s", &proxyid, &userid, &clientid, pass);
-	if (unlikely(clientid < 0 || userid < 0 || proxyid < 0)) {
+	/* The user and password are the rest of it verbatim, split at the
+	 * first comma, which a username can't contain, as either can contain
+	 * spaces that a %s would stop at */
+	if (sscanf(buf, "%d:%d:%"PRId64":%n", &proxyid, &userid, &clientid, &ofs) != 3 ||
+	    !ofs || unlikely(clientid < 0 || userid < 0 || proxyid < 0)) {
 		LOGWARNING("Failed to parse_globaluser ids from command %s", buf);
 		return;
 	}
+	pass = strdupa(buf + ofs);
 	username = strsep(&pass, ",");
-	if (unlikely(!username)) {
+	if (unlikely(!username || !pass)) {
 		LOGWARNING("Failed to parse_globaluser username from command %s", buf);
 		return;
 	}
