@@ -40,6 +40,10 @@ struct notify_instance {
 	UT_hash_handle hh;
 	int64_t id64;
 
+	/* The upstream it came from, and its others */
+	struct notify_source *source;
+	struct notify_instance *source_prev, *source_next;
+
 	char prevhash[68];
 	yyjson_mut_doc *jobid;
 	char *coinbase1;
@@ -81,6 +85,14 @@ struct notify_instance {
 };
 
 typedef struct notify_instance notify_instance_t;
+
+/* The notifies from one upstream connection, oldest first */
+struct notify_source {
+	UT_hash_handle hh;
+	int64_t key;		/* proxy id << 32 | subproxy id */
+	notify_instance_t *head;
+	int count;
+};
 
 typedef struct proxy_instance proxy_instance_t;
 
@@ -254,6 +266,7 @@ struct generator_data {
 
 	mutex_t notify_lock;
 	notify_instance_t *notify_instances;
+	struct notify_source *notify_sources;
 
 	mutex_t share_lock;
 	share_msg_t *shares;
@@ -1226,24 +1239,49 @@ static void clear_notifies(notify_instance_t *dead)
 	}
 }
 
-/* Give ni its id and add it. They're aged after 10 minutes, but an upstream
- * sending notify after notify could make any number meanwhile, so drop the
- * oldest beyond as many as any upstream sends. Only ever found under
- * notify_lock. */
-static void add_notify(gdata_t *gdata, notify_instance_t *ni)
+/* Caller holds notify_lock. Unhash ni and put it on the dead list. */
+static void __del_notify(gdata_t *gdata, notify_instance_t *ni, notify_instance_t **dead)
 {
+	struct notify_source *source = ni->source;
+
+	HASH_DEL(gdata->notify_instances, ni);
+	DL_DELETE2(source->head, ni, source_prev, source_next);
+	if (!--source->count) {
+		HASH_DEL(gdata->notify_sources, source);
+		free(source);
+	}
+	ni->source = NULL;
+	ni->hh.next = *dead;
+	*dead = ni;
+}
+
+/* Give ni from proxi its id and add it. They're aged after 10 minutes, but
+ * an upstream sending notify after notify could make any number meanwhile,
+ * so drop its oldest beyond as many as the stratifier keeps for it. Counted
+ * for each upstream connection, so one can't push out another's work. Only
+ * ever found under notify_lock, but its caller then sends it unlocked, which
+ * is safe as only its own upstream's later notifies, which its caller's
+ * thread adds, could push it out. */
+static void add_notify(gdata_t *gdata, proxy_instance_t *proxi, notify_instance_t *ni)
+{
+	int64_t key = (int64_t)proxi->id << 32 | (uint32_t)proxi->subid;
 	notify_instance_t *dead = NULL;
+	struct notify_source *source;
 
 	mutex_lock(&gdata->notify_lock);
 	ni->id64 = gdata->proxy_notify_id++;
 	HASH_ADD_I64(gdata->notify_instances, id64, ni);
-	while (HASH_COUNT(gdata->notify_instances) > MAX_WORKBASES) {
-		notify_instance_t *oldest = gdata->notify_instances;
-
-		HASH_DEL(gdata->notify_instances, oldest);
-		oldest->hh.next = dead;
-		dead = oldest;
+	HASH_FIND_I64(gdata->notify_sources, &key, source);
+	if (!source) {
+		source = ckzalloc(sizeof(*source));
+		source->key = key;
+		HASH_ADD_I64(gdata->notify_sources, key, source);
 	}
+	ni->source = source;
+	DL_APPEND2(source->head, ni, source_prev, source_next);
+	source->count++;
+	while (source->count > MAX_WORKBASES)
+		__del_notify(gdata, source->head, &dead);
 	mutex_unlock(&gdata->notify_lock);
 	clear_notifies(dead);
 }
@@ -1257,11 +1295,8 @@ static void age_notifies(gdata_t *gdata, const time_t now)
 	HASH_ITER(hh, gdata->notify_instances, ni, tmp) {
 		if (HASH_COUNT(gdata->notify_instances) < 3)
 			break;
-		if (ni->notify_time < now - 600) {
-			HASH_DEL(gdata->notify_instances, ni);
-			ni->hh.next = dead;
-			dead = ni;
-		}
+		if (ni->notify_time < now - 600)
+			__del_notify(gdata, ni, &dead);
 	}
 	mutex_unlock(&gdata->notify_lock);
 	clear_notifies(dead);
@@ -1373,8 +1408,7 @@ static bool parse_notify(proxy_instance_t *proxi, yyjson_val *val)
 	ret = true;
 	ni->notify_time = time(NULL);
 
-	/* Add the notify instance to the parent proxy list, not the subproxy */
-	add_notify(gdata, ni);
+	add_notify(gdata, proxi, ni);
 
 	send_notify(proxi, ni);
 	goto out;
@@ -3952,7 +3986,7 @@ static void sv2_proxy_send_job(proxy_instance_t *proxi, struct sv2_proxy_job *jo
 		ni->sv2_pad_len = sp->pad_len;
 	}
 
-	add_notify(gdata, ni);
+	add_notify(gdata, proxi, ni);
 
 	job->notify_id = ni->id64;
 	/* One flush per tip, tracked here so every path that emits work shares the
