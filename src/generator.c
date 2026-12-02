@@ -2599,8 +2599,11 @@ static void passthrough_send(pass_msg_t *pm)
 	if (unlikely(sent != len)) {
 		LOGWARNING("Failed to passthrough %d bytes of message %s, attempting reconnect",
 			   len, pm->msg);
-		Close(cs->fd);
+		/* Only shut it down, as passthrough_recv() may be reading it,
+		 * and a closed fd's number can be reused by another socket
+		 * before it notices. It closes the socket reconnecting. */
 		proxy->alive = false;
+		shutdown(cs->fd, SHUT_RDWR);
 		reconnect_generator();
 	}
 out:
