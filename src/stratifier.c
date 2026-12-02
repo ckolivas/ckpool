@@ -7102,8 +7102,12 @@ static inline uchar *__user_coinb2(const stratum_instance_t *client, const workb
 
 	id = wb->id;
 	HASH_FIND_I64(client->user_instance->userwbs, &id, userwb);
-	if (unlikely(!userwb))
-		goto out_nouserwb;
+	/* The workbase's own coinb2 has no user to pay in solo mode, so it's
+	 * no stand in for one that hasn't been generated */
+	if (unlikely(!userwb)) {
+		*cb2len = 0;
+		return NULL;
+	}
 	*cb2len = userwb->coinb2len;
 	return userwb->coinb2bin;
 
@@ -7135,6 +7139,12 @@ static double submission_diff(sdata_t *sdata, const stratum_instance_t *client, 
 	 * content while the lock is held. */
 	ck_rlock(&sdata->instance_lock);
 	coinb2bin = __user_coinb2(client, wb, &cb2len);
+	/* Not work it could have been given */
+	if (unlikely(!coinb2bin)) {
+		ck_runlock(&sdata->instance_lock);
+		memset(hash, 0xff, 32);
+		return 0;
+	}
 	coinbase = alloca(wb->coinb1len + wb->enonce1constlen + wb->enonce1varlen +
 			  wb->enonce2varlen + cb2len);
 	memcpy(coinbase, wb->coinb1bin, wb->coinb1len);
@@ -7287,7 +7297,7 @@ static bool __sv2_user_coinb2(const stratum_instance_t *client, const workbase_t
 			return false;
 	}
 	coinb2bin = __user_coinb2(client, wb, &cb2len);
-	if (cb2len <= (int)sizeof(snap->coinb2)) {
+	if (coinb2bin && cb2len <= (int)sizeof(snap->coinb2)) {
 		memcpy(snap->coinb2, coinb2bin, cb2len);
 		snap->coinb2len = cb2len;
 	} else
