@@ -152,6 +152,10 @@ struct proxy_instance {
 	time_t retired;		/* When it went on the retiring list */
 
 	connsock_t cs;
+	/* In passthrough mode, held reading while cs.fd is used to send, which
+	 * another thread does, and writing to close or replace it, so it's
+	 * never sent to once its number could be another socket's */
+	rwlock_t fdlock;
 	bool passthrough;
 	bool sv2_passthrough; /* Upstream accepts SV2 frames over passthrough */
 	bool node;
@@ -607,13 +611,35 @@ out:
 	kill_server(si);
 }
 
+/* Close a passthrough's upstream socket, which its sender may be using */
+static void close_passthrough_fd(proxy_instance_t *proxy, connsock_t *cs)
+{
+	/* Stop a send blocked on it first, which holds the lock */
+	if (cs->fd > 0)
+		shutdown(cs->fd, SHUT_RDWR);
+	wr_lock(&proxy->fdlock);
+	Close(cs->fd);
+	wr_unlock(&proxy->fdlock);
+}
+
 static bool connect_proxy(connsock_t *cs, proxy_instance_t *proxy)
 {
+	int fd;
+
 	if (cs->fd > 0) {
 		epoll_ctl(proxy->epfd, EPOLL_CTL_DEL, cs->fd, NULL);
-		Close(cs->fd);
+		if (ckpool.passthrough)
+			close_passthrough_fd(proxy, cs);
+		else
+			Close(cs->fd);
 	}
-	cs->fd = connect_socket(cs->url, cs->port);
+	fd = connect_socket(cs->url, cs->port);
+	if (ckpool.passthrough) {
+		wr_lock(&proxy->fdlock);
+		cs->fd = fd;
+		wr_unlock(&proxy->fdlock);
+	} else
+		cs->fd = fd;
 	if (cs->fd < 0) {
 		LOGINFO("Failed to connect socket to %s:%s in connect_proxy",
 			cs->url, cs->port);
@@ -2710,9 +2736,14 @@ static void passthrough_send(pass_msg_t *pm)
 {
 	proxy_instance_t *proxy = pm->proxy;
 	connsock_t *cs = pm->cs;
+	bool failed = false;
 	int len, sent;
 
+	/* So the socket checked is the one sent to, and failing shuts it
+	 * down rather than whichever replaced it */
+	rd_lock(&proxy->fdlock);
 	if (unlikely(!proxy->alive || cs->fd < 0)) {
+		rd_unlock(&proxy->fdlock);
 		LOGDEBUG("Dropping send to dead proxy of upstream json msg: %s", pm->msg);
 		goto out;
 	}
@@ -2720,13 +2751,16 @@ static void passthrough_send(pass_msg_t *pm)
 	len = strlen(pm->msg);
 	sent = write_socket(cs->fd, pm->msg, len);
 	if (unlikely(sent != len)) {
-		LOGWARNING("Failed to passthrough %d bytes of message %s, attempting reconnect",
-			   len, pm->msg);
-		/* Only shut it down, as passthrough_recv() may be reading it,
-		 * and a closed fd's number can be reused by another socket
-		 * before it notices. It closes the socket reconnecting. */
+		/* Only shut it down, as passthrough_recv() may be reading it.
+		 * It closes the socket reconnecting. */
 		proxy->alive = false;
 		shutdown(cs->fd, SHUT_RDWR);
+		failed = true;
+	}
+	rd_unlock(&proxy->fdlock);
+	if (unlikely(failed)) {
+		LOGWARNING("Failed to passthrough %d bytes of message %s, attempting reconnect",
+			   len, pm->msg);
 		reconnect_generator();
 	}
 out:
@@ -2748,13 +2782,17 @@ static void passthrough_add_send(proxy_instance_t *proxy, char *msg)
 		/* It's stopped reading, so drop it to reconnect, as the
 		 * clients whose messages are lost will need anyway */
 		__atomic_sub_fetch(&proxy->passsend_bytes, pm->len, __ATOMIC_RELAXED);
+		rd_lock(&proxy->fdlock);
 		if (proxy->alive) {
 			LOGWARNING("Passthrough upstream %d has %d MiB unsent, reconnecting",
 				   proxy->id, PASSSEND_MAX_BYTES >> 20);
 			proxy->alive = false;
-			shutdown(proxy->cs.fd, SHUT_RDWR);
+			if (proxy->cs.fd >= 0)
+				shutdown(proxy->cs.fd, SHUT_RDWR);
+			rd_unlock(&proxy->fdlock);
 			reconnect_generator();
-		}
+		} else
+			rd_unlock(&proxy->fdlock);
 		free(msg);
 		free(pm);
 		return;
@@ -5007,7 +5045,7 @@ static void *passthrough_recv(void *arg)
 			LOGWARNING("Passthrough %d:%s failed to read_socket_line in passthrough_recv, attempting reconnect",
 				   proxi->id, proxi->url);
 			alive = proxi->alive = false;
-			Close(cs->fd);
+			close_passthrough_fd(proxi, cs);
 			reconnect_generator();
 		} else /* No messages during timeout */
 			LOGDEBUG("Passthrough %d:%s no messages received", proxi->id, proxi->url);
@@ -6190,6 +6228,7 @@ static proxy_instance_t *__add_proxy(gdata_t *gdata, const int id)
 
 	gdata->proxies_generated++;
 	proxy = ckzalloc(sizeof(proxy_instance_t));
+	rwlock_init(&proxy->fdlock);
 	proxy->id = id;
 	proxy->url = strdup(ckpool.proxyurl[id]);
 	proxy->baseurl = strdup(proxy->url);
