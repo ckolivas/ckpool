@@ -53,10 +53,21 @@
     <p id="upstream-note" class="muted" hidden></p>
     <div class="table-wrap">
       <table id="upstreams">
-        <thead><tr><th>#</th><th>Pool</th><th>Protocol</th><th>State</th><th>User</th>
-          <th>Diff</th><th>Accepted</th><th>Rejected</th></tr></thead>
+        <thead><tr><th>#</th><th>Pool</th><th>Protocol</th><th>State</th><th>Latency</th>
+          <th>User</th><th>Diff</th><th>Accepted</th><th>Rejected</th></tr></thead>
         <tbody></tbody>
       </table>
+    </div>
+    <h2>Block being mined</h2>
+    <p id="block-note" class="muted" hidden></p>
+    <div id="block" class="card block" hidden>
+      <dl>
+        <dt>Height</dt><dd id="block-height"></dd>
+        <dt>Difficulty</dt><dd id="block-diff"></dd>
+        <dt>Scriptsig</dt><dd id="block-scriptsig" class="mono"></dd>
+        <dt>Value</dt><dd><span class="amount" id="block-value"></span></dd>
+        <dt>Outputs</dt><dd id="block-outputs"></dd>
+      </dl>
     </div>
     <p class="muted small" id="fetched"></p>
   </section>

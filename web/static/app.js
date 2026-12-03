@@ -98,6 +98,33 @@ function duration(seconds) {
   return s + "s";
 }
 
+function si(n) {
+  if (typeof n !== "number" || !isFinite(n)) return "-";
+  const units = ["", "k", "M", "G", "T", "P", "E"];
+  let i = 0;
+  while (Math.abs(n) >= 1000 && i < units.length - 1) {
+    n /= 1000;
+    i++;
+  }
+  return n.toFixed(2) + (units[i] ? " " + units[i] : "");
+}
+
+function btc(sats) {
+  if (typeof sats !== "number" || !isFinite(sats)) return "-";
+  return Math.floor(sats / 1e8) + "." + String(sats % 1e8).padStart(8, "0") + " BTC";
+}
+
+function milliseconds(ms) {
+  if (typeof ms !== "number" || !isFinite(ms)) return "-";
+  return (ms < 10 ? ms.toFixed(1) : Math.round(ms)) + " ms";
+}
+
+// An address shortened as its first 8 and last 6 characters, in groups of 4
+function shortAddress(a) {
+  const group = (s) => s.match(/.{1,4}/g).join(" ");
+  return a.length <= 20 ? group(a) : group(a.slice(0, 8)) + "..." + group(a.slice(-6));
+}
+
 function ago(when, now) {
   if (!when) return "never";
   return duration(now - when) + " ago";
@@ -240,8 +267,12 @@ function renderStatus(s) {
   const note = $("upstream-note");
   note.hidden = !s.error;
   note.textContent = s.error || "";
+  const info = s.poolinfo || {};
   const rows = (s.upstreams || []).map((u, i) => {
     let state = u.active ? "In use" : u.disabled ? "Disabled" : u.alive ? "Standby" : "Down";
+    let latency = "-";
+    if (u.active && info.latency && info.latency.url === u.url)
+      latency = info.latency.ms === null ? "No connect" : milliseconds(info.latency.ms);
     const cls = u.active ? "good" : u.alive ? "" : "bad";
     // The key gets its own line, so show the url without it
     const pool = el("td", { class: "url" }, u.key ? u.url.slice(0, -(u.key.length + 1)) : u.url);
@@ -251,13 +282,47 @@ function renderStatus(s) {
       pool,
       el("td", {}, el("span", { class: "proto " + u.protocol.toLowerCase() }, u.protocol)),
       el("td", {}, el("span", { class: "state " + cls }, state)),
+      el("td", {}, latency),
       el("td", { class: "url" }, u.auth || ""),
       el("td", {}, number(u.diff)),
       el("td", {}, number(u.accepted)),
       el("td", {}, number(u.rejected)));
   });
-  setRows($("upstreams"), rows, s.up ? "No upstream pool connected yet" : "ckproxy is not running", 8);
+  setRows($("upstreams"), rows, s.up ? "No upstream pool connected yet" : "ckproxy is not running", 9);
+  renderBlock(s.up ? info : {});
   $("fetched").textContent = s.fetched ? "Updated " + new Date(s.fetched * 1000).toLocaleTimeString() : "";
+}
+
+function renderBlock(info) {
+  const b = info.block;
+  const note = $("block-note");
+  $("block").hidden = !b;
+  note.hidden = !!b;
+  note.textContent = info.block_error || "Waiting for a job from ckproxy";
+  if (!b) return;
+  $("block-height").textContent = b.height === null ? "-" : String(b.height);
+  $("block-diff").textContent = si(b.difficulty);
+  $("block-scriptsig").textContent = b.scriptsig;
+  $("block-value").textContent = btc(b.value);
+  const outs = b.outputs.map((o) => {
+    let label;
+    if (o.address) {
+      // In full, in groups of 4 that copy without the gaps; shortened on
+      // narrow screens
+      const groups = o.address.match(/.{1,4}/g).map((g) => el("span", { class: "g" }, g));
+      label = el("span", { class: "mono" + (o.ours ? " ours" : ""), title: o.address },
+                 el("span", { class: "addr-full" }, groups),
+                 el("span", { class: "addr-short" }, shortAddress(o.address)),
+                 o.ours ? " \u2605" : "");
+    } else if (o.op_return !== undefined) {
+      label = el("span", { class: "mono muted" }, "OP_RETURN: " + o.op_return);
+    } else {
+      label = el("span", { class: "mono muted", title: o.script }, "Script " + o.script.slice(0, 16) + "...");
+    }
+    return el("div", { class: "output" }, label,
+              el("span", { class: "amount" }, o.value || o.address ? btc(o.value) : ""));
+  });
+  $("block-outputs").replaceChildren(...outs);
 }
 
 async function refreshMiners() {

@@ -535,6 +535,324 @@ def upstream_view(proxystats, proxyinfo):
     return upstreams
 
 
+# ---------------------------------------------------------------------------
+# The pool in use: its latency, and the block ckproxy's miners are working on
+#
+# Both are measured from outside ckproxy. The latency is the time a TCP
+# connect to the pool takes, after the name is resolved. The block comes from
+# subscribing to ckproxy's own miner port without authorising, which gets the
+# job every miner gets: in proxy mode ckproxy hands them all the upstream job,
+# whose coinbase the pool built for the user ckproxy authorises as. Neither
+# runs unless someone is looking at the status page.
+# ---------------------------------------------------------------------------
+
+POOLINFO_INTERVAL = 20
+POOLINFO_IDLE = 60
+# The pool's latency is measured less often than the job is read, and again
+# straight away when the pool in use changes
+LATENCY_INTERVAL = 60
+POOLINFO_AGENT = "ckproxy-web"
+MAX_JOB = 1 << 20
+BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+# bech32 prefix, base58 P2PKH and P2SH versions
+NETWORKS = {"main": ("bc", 0x00, 0x05), "test": ("tb", 0x6f, 0xc4),
+            "regtest": ("bcrt", 0x6f, 0xc4)}
+
+
+def tcp_connect_ms(host, port, timeout=5.0):
+    """Milliseconds a TCP connect to host:port takes, not counting the name
+    lookup, or None if no address connects."""
+    try:
+        addrs = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return None
+    for family, kind, proto, _, addr in addrs:
+        sock = socket.socket(family, kind, proto)
+        sock.settimeout(timeout)
+        try:
+            start = time.perf_counter()
+            sock.connect(addr)
+            return (time.perf_counter() - start) * 1000
+        except OSError:
+            continue
+        finally:
+            sock.close()
+    return None
+
+
+def fetch_job(host, port, timeout=5.0):
+    """Subscribe to a stratum server and return (subscribe result, the
+    first mining.notify's params). Never authorises."""
+    deadline = time.monotonic() + timeout
+    req = {"id": 1, "method": "mining.subscribe", "params": [POOLINFO_AGENT]}
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        sock.sendall(json.dumps(req).encode() + b"\n")
+        buf, sub, notify = b"", None, None
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("no job from ckproxy within %gs" % timeout)
+            sock.settimeout(remaining)
+            data = sock.recv(65536)
+            if not data:
+                raise ConnectionError("ckproxy closed the connection without a job")
+            buf += data
+            if len(buf) > MAX_JOB:
+                raise ValueError("ckproxy sent an oversized message")
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                if not line.strip():
+                    continue
+                msg = json.loads(line)
+                if not isinstance(msg, dict):
+                    continue
+                if msg.get("id") == 1:
+                    if not isinstance(msg.get("result"), list):
+                        raise ValueError("ckproxy refused the subscribe: %r" % msg.get("error"))
+                    sub = msg["result"]
+                elif msg.get("method") == "mining.notify":
+                    notify = msg.get("params")
+                if sub is not None and notify is not None:
+                    return sub, notify
+
+
+def b58encode(data):
+    num = int.from_bytes(data, "big")
+    out = ""
+    while num:
+        num, rem = divmod(num, 58)
+        out = B58_ALPHABET[rem] + out
+    return "1" * (len(data) - len(data.lstrip(b"\0"))) + out
+
+
+def base58check(version, payload):
+    data = bytes([version]) + payload
+    return b58encode(data + hashlib.sha256(hashlib.sha256(data).digest()).digest()[:4])
+
+
+def _bech32_polymod(values):
+    gen = (0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3)
+    chk = 1
+    for v in values:
+        top = chk >> 25
+        chk = (chk & 0x1ffffff) << 5 ^ v
+        for i in range(5):
+            if (top >> i) & 1:
+                chk ^= gen[i]
+    return chk
+
+
+def segwit_address(hrp, version, program):
+    """BIP173 (version 0, bech32) or BIP350 (version 1+, bech32m) address."""
+    data, acc, bits = [version], 0, 0
+    for b in program:
+        acc = acc << 8 | b
+        bits += 8
+        while bits >= 5:
+            bits -= 5
+            data.append(acc >> bits & 31)
+    if bits:
+        data.append(acc << (5 - bits) & 31)
+    const = 1 if version == 0 else 0x2bc830a3
+    expanded = [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp]
+    mod = _bech32_polymod(expanded + data + [0] * 6) ^ const
+    data += [mod >> 5 * (5 - i) & 31 for i in range(6)]
+    return hrp + "1" + "".join(BECH32_CHARSET[d] for d in data)
+
+
+def address_network(auth):
+    """Which network a pool username's address belongs to, mainnet if it is
+    not an address."""
+    name = (auth or "").split(".")[0].lower()
+    if name.startswith("bcrt1"):
+        return "regtest"
+    if name.startswith("tb1") or name[:1] in ("m", "n", "2"):
+        return "test"
+    return "main"
+
+
+def printable(data):
+    """Bytes as text, with anything but printable ASCII shown as a dot."""
+    return "".join(chr(b) if 0x20 <= b < 0x7f else "." for b in data)
+
+
+def decode_output_script(script, network):
+    """An output as {"address": ...}, {"op_return": text} or {"script": hex}."""
+    hrp, p2pkh, p2sh = NETWORKS[network]
+    n = len(script)
+    if n == 25 and script[:3] == b"\x76\xa9\x14" and script[23:] == b"\x88\xac":
+        return {"address": base58check(p2pkh, script[3:23])}
+    if n == 23 and script[:2] == b"\xa9\x14" and script[22] == 0x87:
+        return {"address": base58check(p2sh, script[2:22])}
+    if 4 <= n <= 42 and (script[0] == 0 or 0x51 <= script[0] <= 0x60) and script[1] == n - 2:
+        version = script[0] - 0x50 if script[0] else 0
+        if version or n - 2 in (20, 32):
+            return {"address": segwit_address(hrp, version, script[2:])}
+    if n and script[0] == 0x6a:
+        data = script[1:]
+        # Without the push opcode in front of the data
+        if data and 1 <= data[0] <= 0x4b:
+            data = data[1:]
+        elif data[:1] == b"\x4c":
+            data = data[2:]
+        return {"op_return": printable(data)}
+    return {"script": script.hex()}
+
+
+class _Reader:
+    def __init__(self, data):
+        self.data, self.pos = data, 0
+
+    def take(self, n):
+        if n < 0 or self.pos + n > len(self.data):
+            raise ValueError("the coinbase transaction is truncated")
+        out = self.data[self.pos:self.pos + n]
+        self.pos += n
+        return out
+
+    def uint(self, n):
+        return int.from_bytes(self.take(n), "little")
+
+    def varint(self):
+        first = self.uint(1)
+        if first < 0xfd:
+            return first
+        return self.uint({0xfd: 2, 0xfe: 4, 0xff: 8}[first])
+
+
+def coinbase_height(scriptsig):
+    """The BIP34 height pushed first in a coinbase scriptsig, or None."""
+    if not scriptsig:
+        return None
+    op = scriptsig[0]
+    if 1 <= op <= 8 and len(scriptsig) > op:
+        return int.from_bytes(scriptsig[1:1 + op], "little")
+    if 0x51 <= op <= 0x60:
+        return op - 0x50
+    return 0 if op == 0 else None
+
+
+def nbits_difficulty(nbits):
+    """Network difficulty from the compact target in a job, as hex."""
+    bits = int(nbits, 16)
+    target = (bits & 0xffffff) * 256 ** ((bits >> 24) - 3)
+    return 0xffff * 256 ** (0x1d - 3) / target if target else None
+
+
+def decode_job(sub, notify, auth=None):
+    """The block a stratum job builds: height, difficulty, coinbase scriptsig
+    and outputs. auth is the user ckproxy authorises as upstream, whose
+    address the outputs are matched against and whose network they are
+    encoded for."""
+    if not isinstance(sub, list) or len(sub) < 3 or not isinstance(notify, list) or len(notify) < 8:
+        raise ValueError("ckproxy sent a malformed job")
+    enonce1, nonce2len = sub[1], sub[2]
+    coinb1, coinb2, nbits = notify[2], notify[3], notify[6]
+    if not all(isinstance(x, str) for x in (enonce1, coinb1, coinb2, nbits)) or \
+            not isinstance(nonce2len, int) or not 0 <= nonce2len <= 16:
+        raise ValueError("ckproxy sent a malformed job")
+    tx = _Reader(bytes.fromhex(coinb1 + enonce1 + "00" * nonce2len + coinb2))
+    tx.take(4)
+    count = tx.varint()
+    if count == 0:  # segwit marker and flag
+        tx.take(1)
+        count = tx.varint()
+    if count != 1:
+        raise ValueError("the coinbase transaction has %d inputs" % count)
+    tx.take(36)
+    scriptsig = tx.take(tx.varint())
+    tx.take(4)
+    network = address_network(auth)
+    ours = (auth or "").split(".")[0]
+    outputs, total = [], 0
+    for _ in range(tx.varint()):
+        value = tx.uint(8)
+        out = decode_output_script(tx.take(tx.varint()), network)
+        out["value"] = value
+        out["ours"] = bool(ours) and out.get("address", "").lower() == ours.lower()
+        outputs.append(out)
+        total += value
+    return {"height": coinbase_height(scriptsig), "difficulty": nbits_difficulty(nbits),
+            "scriptsig": printable(scriptsig), "value": total, "outputs": outputs,
+            "network": network}
+
+
+def miner_address(listen):
+    """Where to reach ckproxy's own miner port, from config_listen()."""
+    if not listen or not listen.get("port"):
+        return None
+    host = (listen.get("host") or "").strip("[]")
+    if host in ("", "0.0.0.0"):
+        host = "127.0.0.1"
+    elif host == "::":
+        host = "::1"
+    return host, listen["port"]
+
+
+class PoolInfo(threading.Thread):
+    def __init__(self, settings, poller):
+        super().__init__(name="poolinfo", daemon=True)
+        self.settings = settings
+        self.poller = poller
+        self.wanted = 0.0
+        self.latency_at = 0.0
+        self.timeout = 5.0
+        self.wake = threading.Event()
+        self.snapshot = {"latency": None, "block": None, "block_error": None}
+
+    def want(self):
+        """The status page was fetched: keep refreshing for a while."""
+        idle = time.monotonic() - self.wanted > POOLINFO_IDLE
+        self.wanted = time.monotonic()
+        if idle:
+            self.wake.set()
+
+    def refresh(self):
+        upstreams = self.poller.snapshot.get("upstreams") or []
+        active = next((u for u in upstreams if u.get("active")), None)
+        snap = {"latency": None, "block": None, "block_error": None, "fetched": time.time()}
+        if active is None:
+            self.snapshot = snap
+            return
+        try:
+            pool = parse_pool_url(active.get("url"))
+        except ValueError:
+            pool = None
+        last = self.snapshot.get("latency")
+        if pool and last and last.get("url") == active.get("url") and \
+                time.monotonic() - self.latency_at < LATENCY_INTERVAL:
+            snap["latency"] = last
+        elif pool:
+            snap["latency"] = {"url": active.get("url"),
+                               "ms": tcp_connect_ms(pool["host"], pool["port"], self.timeout)}
+            self.latency_at = time.monotonic()
+        try:
+            where = miner_address(config_listen(load_config(self.settings.proxy_conf)[0]))
+            if where is None:
+                raise ValueError("ckproxy's miner port is not in its config")
+            sub, notify = fetch_job(where[0], where[1], self.timeout)
+            block = decode_job(sub, notify, active.get("auth"))
+            block["url"] = active.get("url")
+            snap["block"] = block
+        except ConnectionRefusedError:
+            snap["block_error"] = "ckproxy is not accepting miners yet"
+        except (OSError, ValueError) as e:
+            snap["block_error"] = "Cannot read the current job from ckproxy: %s" % e
+        self.snapshot = snap
+
+    def run(self):
+        while True:
+            if time.monotonic() - self.wanted < POOLINFO_IDLE:
+                try:
+                    self.refresh()
+                except Exception:
+                    log.exception("Pool info refresh failed")
+                self.wake.wait(POOLINFO_INTERVAL)
+            else:
+                self.wake.wait()
+            self.wake.clear()
+
+
 class Poller(threading.Thread):
     def __init__(self, settings):
         super().__init__(name="poller", daemon=True)
@@ -552,8 +870,11 @@ class Poller(threading.Thread):
             proxyinfo = ckp_json(sockdir, "stratifier", "proxyinfo {}")
             snap["workers"] = strip_passwords(ckp_json(sockdir, "stratifier", "workers")
                                               .get("workers", []))
-            snap["clients"] = strip_passwords(ckp_json(sockdir, "stratifier", "clients")
-                                              .get("clients", []))
+            # Without the pool info's own short lived connections
+            snap["clients"] = [c for c in strip_passwords(
+                ckp_json(sockdir, "stratifier", "clients").get("clients", []))
+                if not (isinstance(c, dict) and c.get("useragent") == POOLINFO_AGENT
+                        and not c.get("authorised"))]
         except CkproxyDown as e:
             self.snapshot = {"up": False, "error": "ckproxy is not running (%s)" % e,
                              "fetched": snap["fetched"]}
@@ -1366,6 +1687,7 @@ class App:
         self.token_hash = read_token_hash(settings.token_hash) if settings.token else None
         self.logins = RateLimit()
         self.poller = Poller(settings)
+        self.poolinfo = PoolInfo(settings, self.poller)
         self.applier = Applier(settings)
         self.pool_tester = PoolTester()
         self.changes_path = os.path.join(settings.state_dir, "pools-changed.json")
@@ -1381,6 +1703,7 @@ class App:
                 self.routes[(method, path)] = (public, func)
         if start_poller:
             self.poller.start()
+            self.poolinfo.start()
 
     def refused(self, addr):
         """Log refused sources: each at most once an hour, and at most 20
@@ -1446,6 +1769,8 @@ class App:
         out["workers"] = len(snap.get("workers") or [])
         out["clients"] = len(snap.get("clients") or [])
         out["mode"] = self.settings.mode()
+        self.poolinfo.want()
+        out["poolinfo"] = self.poolinfo.snapshot
         out["cert_warning"] = self.cert_warning()
         out["changed"] = self.last_change()
         out["now"] = time.time()

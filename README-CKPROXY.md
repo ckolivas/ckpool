@@ -74,6 +74,13 @@ It shows the hashrate, shares, connected miners, the upstream pools with
 their protocol and SV2 authority key, and ckproxy's log, and it can add,
 remove, reorder and test upstream pools.
 
+While the status page is open, it also measures the TCP connect time to the
+pool in use once a minute, and shows the block being mined: the height, network
+difficulty, coinbase scriptsig and outputs, with the address ckproxy
+authorises as starred. It reads these by subscribing to ckproxy's miner port
+like a miner, without authorising, so it needs no extra logging from
+ckproxy.
+
 Saving pools checks each url and SV2 authority key, shows the keys to compare
 against the ones the pools publish, warns about a Stratum V1 pool placed
 after a Stratum V2 one (blocking the SV2 port would then move the proxy to a

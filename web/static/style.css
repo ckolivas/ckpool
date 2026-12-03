@@ -104,6 +104,9 @@ tbody tr:last-child td { border-bottom: none; }
 tr.idle td { color: var(--muted); }
 
 .url { word-break: break-all; }
+/* Tables scroll sideways rather than squeezing urls a few letters wide */
+.table-wrap .url { min-width: 11rem; }
+.table-wrap td:not(.url) { white-space: nowrap; }
 .key { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.8rem; color: var(--muted); word-break: break-all; }
 .key strong { color: var(--fg); }
 
@@ -209,9 +212,30 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.45); }
 .warning.strong { font-weight: 600; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 0.6rem; margin-top: 1rem; }
 
+.block dl { display: grid; grid-template-columns: 7rem 1fr; gap: 0.45rem 1rem; margin: 0; }
+.block dt { color: var(--muted); }
+.block dd { margin: 0; min-width: 0; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; word-break: break-all; }
+.output { display: flex; justify-content: space-between; gap: 1rem; }
+.output .mono { min-width: 0; }
+.ours { font-weight: 700; }
+.addr-full .g { display: inline-block; margin-right: 0.4em; }
+.addr-full .g:last-child { margin-right: 0; }
+.addr-short { display: none; }
+.amount { font-variant-numeric: tabular-nums; white-space: nowrap; margin-left: auto; }
+.block dd > .amount { display: block; text-align: right; }
+
 code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.9em; }
 
 @media (max-width: 640px) {
+  .addr-full { display: none; }
+  .addr-short { display: inline; }
+  /* Labels above their values, and each output's amount under its address */
+  .block dl { grid-template-columns: 1fr; gap: 0.1rem; }
+  .block dt { font-size: 0.8rem; margin-top: 0.45rem; }
+  .block dt:first-child { margin-top: 0; }
+  .output { flex-wrap: wrap; row-gap: 0; margin-bottom: 0.35rem; }
+  .output > .mono { flex: 1 1 100%; }
   header { padding: 0.5rem 1rem; gap: 0.75rem; }
   main { padding: 1rem; }
   .pool { grid-template-columns: 1fr; }
