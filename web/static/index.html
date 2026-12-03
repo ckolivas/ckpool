@@ -119,8 +119,10 @@
     <ol id="confirm-pools"></ol>
     <div id="confirm-warnings"></div>
     <p id="confirm-listen" class="warning" hidden></p>
-    <p class="warning">Saving restarts ckproxy, which briefly disconnects every miner. If it
-      does not come back, the current pools are restored.</p>
+    <p class="warning">Saving restarts ckproxy, which disconnects every miner. Most reconnect
+      within seconds, but some (cgminer based ones such as Avalons) switch to their backup pool
+      and take a few minutes to return. If ckproxy does not come back, the current pools are
+      restored.</p>
     <div class="dialog-actions">
       <button value="cancel">Cancel</button>
       <button value="save" class="primary danger">Save and restart</button>

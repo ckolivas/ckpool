@@ -77,7 +77,10 @@ remove, reorder and test upstream pools.
 Saving pools checks each url and SV2 authority key, shows the keys to compare
 against the ones the pools publish, warns about a Stratum V1 pool placed
 after a Stratum V2 one (blocking the SV2 port would then move the proxy to a
-hijackable connection), and restarts ckproxy with the new config. If ckproxy
+hijackable connection), and restarts ckproxy with the new config. The restart
+disconnects every miner: most reconnect within seconds, but some (cgminer
+based ones such as Avalons) fail over to their backup pool and take a few
+minutes to return, so avoid saving more often than needed. If ckproxy
 does not come back with it, for example because the new miner port is in
 use, the previous config is restored. Every change is logged with the
 address it came from and shown in a banner until acknowledged.
