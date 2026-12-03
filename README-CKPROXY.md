@@ -1,6 +1,6 @@
 # Stratum proxy installation
 
-## All-in-one proxy quickstart
+## All-in-one proxy & web interface quickstart
 
 ```bash
 wget https://api.bitbucket.org/2.0/repositories/ckolivas/ckpool/src/master/scripts/install-ckproxy.sh
