@@ -2,7 +2,9 @@ AM_CPPFLAGS = -I$(top_srcdir)/src -I$(top_builddir)
 LDADD = $(top_srcdir)/src/libckpool.a
 
 check_PROGRAMS = sha256 validate_address reject_stats base64 cmdarg api_reply api_handlers
-TESTS = sha256 validate_address reject_stats base64 cmdarg api_reply api_handlers
+TESTS = sha256 validate_address reject_stats base64 cmdarg api_reply api_handlers web.sh
+# The ckproxy web interface, in Python; skipped without python 3.9 or later
+EXTRA_DIST = web.sh
 
 sha256_SOURCES = sha256.c
 base64_SOURCES = base64.c
