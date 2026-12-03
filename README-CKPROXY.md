@@ -49,7 +49,7 @@ The proxy aggregates all your miners into a single upstream connection, which
 substantially reduces bandwidth to the upstream pool and keeps working through
 brief upstream outages.
 
-Configuration is written to `/etc/ckpool/ckproxy.conf` and logs go to
+Configuration is written to `/etc/ckproxy/proxy/ckproxy.conf` and logs go to
 `/var/log/ckproxy`. The service starts on boot and can be managed with:
 
 ```bash
@@ -58,8 +58,64 @@ systemctl restart ckproxy
 journalctl -u ckproxy -f
 ```
 
-To change pools or ports later, edit `/etc/ckpool/ckproxy.conf` and restart the
-service. See the `ckproxy.conf` example in the source directory for the full
-list of configuration options, including Stratum V2 job declaration.
+To change pools or ports later, use the web interface below, or edit
+`/etc/ckproxy/proxy/ckproxy.conf` and restart the service. See the
+`ckproxy.conf` example in the source directory for the full list of
+configuration options, including Stratum V2 job declaration.
+
+Installs from before the web interface kept the config in
+`/etc/ckpool/ckproxy.conf`. Re-running the installer copies it to the new
+location, and offers to keep its pools, leaving the original untouched.
+
+## Web interface
+
+The installer offers a web interface, `ckproxy-web`, on port 8080 by default.
+It shows the hashrate, shares, connected miners, the upstream pools with
+their protocol and SV2 authority key, and ckproxy's log, and it can add,
+remove, reorder and test upstream pools.
+
+Saving pools checks each url and SV2 authority key, shows the keys to compare
+against the ones the pools publish, warns about a Stratum V1 pool placed
+after a Stratum V2 one (blocking the SV2 port would then move the proxy to a
+hijackable connection), and restarts ckproxy with the new config. If ckproxy
+does not come back with it, for example because the new miner port is in
+use, the previous config is restored. Every change is logged with the
+address it came from and shown in a banner until acknowledged.
+
+It runs as its own service, as ckproxy's user, using only Python 3.9 or later
+from the distribution:
+
+```bash
+systemctl status ckproxy-web
+journalctl -u ckproxy-web -f
+```
+
+### Access
+
+Anyone who can use the web interface can redirect your hashrate, so access is
+limited, and changing it means re-running the installer: the web interface
+cannot change its own access settings, which are in
+`/etc/ckproxy/ckproxy-web.conf`.
+
+- **Local network only (the default).** Only connections from loopback and
+  private network addresses (10/8, 172.16/12, 192.168/16, link local and IPv6
+  ULA) are accepted, wherever they arrive. Tailscale and other 100.64/10
+  addresses can be allowed too. No token is needed unless you ask for one.
+- **Access token on the local network.** For networks shared with others, and
+  for setups that make internet clients look local: a reverse proxy on the
+  same machine, or a port forward that rewrites source addresses (some
+  routers, Docker, VPS NAT rules).
+- **Internet access.** Any address is accepted, but the access token and
+  HTTPS are required. The installer makes a self-signed certificate valid for
+  a year for the public name or address you give, or copies your own (for
+  example from certbot; re-run the installer after renewing it). Forward the
+  same port number on your router as the web interface uses.
+
+The installer prints a pairing link, `/pair#TOKEN`, that logs a browser in;
+the token after `#` is never sent to the server or recorded in the browser
+history. With a self-signed certificate, check the SHA-256 fingerprint the
+installer prints against the one the browser shows before accepting it.
+Re-run the installer to see the token again, make a new one, or renew the
+certificate.
 
 Good luck.
