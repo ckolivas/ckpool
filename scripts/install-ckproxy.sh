@@ -122,10 +122,13 @@ parse_pool_url() {
 # mining.subscribe handshake; SV2 pools are Noise-encrypted so only the TCP
 # connection is tested.
 test_pool() {
-    local host="$1" port="$2" sv2="$3" req resp
+    local host="$1" port="$2" sv2="$3" req resp addr
+    # /dev/tcp takes IPv6 addresses without the brackets
+    addr="${host#[}"
+    addr="${addr%]}"
     if [ "$sv2" = true ]; then
         echo "Testing TCP connection to $host:$port (SV2 - handshake is encrypted, testing reachability only)..."
-        if timeout 10 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$host" "$port" 2>/dev/null; then
+        if timeout 10 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$addr" "$port" 2>/dev/null; then
             echo "Connection to $host:$port succeeded."
             return 0
         fi
@@ -135,7 +138,7 @@ test_pool() {
     echo "Testing stratum connection to $host:$port..."
     req='{"id": 1, "method": "mining.subscribe", "params": ["ckproxy-installer"]}'
     resp=$(timeout 10 bash -c 'exec 3<>"/dev/tcp/$0/$1"; printf "%s\n" "$2" >&3; head -n 1 <&3' \
-        "$host" "$port" "$req" 2>/dev/null || true)
+        "$addr" "$port" "$req" 2>/dev/null || true)
     if [[ "$resp" == *'"result"'* ]]; then
         echo "Connection to $host:$port succeeded (valid stratum response received)."
         return 0
@@ -404,7 +407,8 @@ install -d -m 0755 -o "$service_user" -g "$service_group" "$LOG_DIR"
 
 if [ "$keep_config" = true ]; then
     pool_count=$(conf_value 'len(c.get("proxy") or [])')
-    bind_port=$(conf_value '(c.get("serverurl") or ["0.0.0.0:3334"])[0].rpartition(":")[2]')
+    # serverurl may be a single string or a list
+    bind_port=$(conf_value '([c["serverurl"]] if isinstance(c.get("serverurl"), str) else c.get("serverurl") or ["0.0.0.0:3334"])[0].rpartition(":")[2]')
     echo "Keeping the $pool_count upstream pool(s) in $CONF_FILE."
 else
     prompt_pools
@@ -425,7 +429,8 @@ CONF
 fi
 chown "$service_user:$service_group" "$CONF_FILE"
 chmod 0640 "$CONF_FILE"
-log_dir=$(conf_value 'c.get("logdir") or "logs"')
+# ckproxy runs from /, so a relative logdir is relative to it
+log_dir=$(conf_value '"/" + (c.get("logdir") or "logs").lstrip("/")')
 
 # Create systemd service. The control sockets go in /run/ckproxy, kept
 # across restarts. The web interface applies pool changes by having ckproxy
@@ -516,10 +521,16 @@ if ask_yes "Install the web interface?" y; then
                 read -p "Private key file${own_key:+ (default: $own_key)}: " key_in
                 cert_in=${cert_in:-$own_cert}
                 key_in=${key_in:-$own_key}
-                if [ -r "$cert_in" ] && [ -r "$key_in" ] && openssl x509 -noout -in "$cert_in" 2>/dev/null; then
+                # The key must be unencrypted and belong to the certificate,
+                # or ckproxy-web cannot start
+                if [ -r "$cert_in" ] && [ -r "$key_in" ] && \
+                   cert_pub=$(openssl x509 -noout -pubkey -in "$cert_in" 2>/dev/null) && \
+                   key_pub=$(openssl pkey -pubout -passin pass: -in "$key_in" 2>/dev/null) && \
+                   [ -n "$cert_pub" ] && [ "$cert_pub" = "$key_pub" ]; then
                     break
                 fi
-                echo "Cannot read a certificate and key from those files."
+                echo "Cannot read a certificate and its matching, unencrypted private key from"
+                echo "those files."
             done
             # Copied, as the originals are usually readable by root only.
             # Re-run the installer after renewing them.
@@ -649,7 +660,7 @@ $caps
 WantedBy=multi-user.target
 UNIT
 elif [ -f "$WEB_SERVICE_FILE" ]; then
-    systemctl disable ckproxy-web 2>/dev/null || true
+    systemctl disable --now ckproxy-web 2>/dev/null || true
     rm -f "$WEB_SERVICE_FILE"
     echo "Removed the web interface service."
 fi
@@ -668,9 +679,14 @@ echo "Connect miners to: stratum+tcp://$lan:$bind_port"
 if [ "$web" = true ]; then
     echo
     if [ "$internet" = true ]; then
-        echo "Web interface: https://$public_name:$web_port/"
+        # An IPv6 address goes in brackets in a url
+        url_name=$public_name
+        if [[ "$url_name" == *:* ]]; then
+            url_name="[$url_name]"
+        fi
+        echo "Web interface: https://$url_name:$web_port/"
         echo "Open this pairing link once on each browser to log in:"
-        echo "  https://$public_name:$web_port/pair#$access_token"
+        echo "  https://$url_name:$web_port/pair#$access_token"
         echo "From the local network: https://$lan:$web_port/pair#$access_token"
         if [ -z "$own_cert" ]; then
             echo "The browser will warn that the certificate is self-signed. Accept it only if"
