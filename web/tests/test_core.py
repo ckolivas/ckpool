@@ -218,6 +218,9 @@ class ConfigTest(unittest.TestCase):
         # Unchanged is fine even when not editable
         web.build_config(hand, pools, 3334)
         self.assertFalse(web.config_listen(dict(CONFIG, sv2url=["0.0.0.0:3336"]))["editable"])
+        # str.isdigit() takes "²", which int() refuses
+        odd = web.config_listen({"serverurl": "0.0.0.0:\u00b2"})
+        self.assertEqual((odd["port"], odd["editable"]), (None, False))
         default = web.config_listen({"proxy": []})
         self.assertEqual(default["port"], 3334)
         self.assertEqual(web.build_config({"proxy": []}, [dict(pools[0], orig=None)], 3340)["serverurl"], ["0.0.0.0:3340"])

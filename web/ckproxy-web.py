@@ -178,6 +178,12 @@ def _printable(text):
     return all(0x20 < ord(c) < 0x7f for c in text)
 
 
+def is_digits(text):
+    """ASCII digits only: str.isdigit() also takes characters such as "²",
+    which int() refuses."""
+    return text.isascii() and text.isdigit()
+
+
 def parse_pool_url(url):
     """Check a pool url as ckproxy will read it.
 
@@ -211,7 +217,7 @@ def parse_pool_url(url):
             raise ValueError("An IPv6 pool address must be written as [address]:port")
     if not host:
         raise ValueError("The pool url has no host")
-    if not port.isdigit() or not 1 <= int(port) <= 65535:
+    if not is_digits(port) or not 1 <= int(port) <= 65535:
         raise ValueError("%r is not a valid port" % port)
     key = None
     if slash and path:
@@ -308,9 +314,9 @@ def config_listen(doc):
     editable = len(urls) == 1 and isinstance(urls[0], str) and not doc.get("sv2url")
     first = urls[0] if isinstance(urls[0], str) else ""
     host, _, port = first.rpartition(":")
-    if not port.isdigit():
+    if not is_digits(port):
         editable = False
-    return {"host": host, "port": int(port) if port.isdigit() else None,
+    return {"host": host, "port": int(port) if is_digits(port) else None,
             "editable": editable, "urls": urls}
 
 
@@ -613,7 +619,7 @@ class Sessions:
 
     def valid(self, cookie):
         expiry, _, mac = (cookie or "").partition(".")
-        if not expiry.isdigit() or len(expiry) > 12:
+        if not is_digits(expiry) or len(expiry) > 12:
             return False
         if not hmac.compare_digest(mac.encode(), self._mac(int(expiry)).encode()):
             return False
@@ -692,7 +698,7 @@ def parse_host(value):
             return None
     if not rest:
         return name.lower(), None
-    if rest[0] != ":" or not rest[1:].isdigit() or len(rest) > 6:
+    if rest[0] != ":" or not is_digits(rest[1:]) or len(rest) > 6:
         return None
     return name.lower(), int(rest[1:])
 
@@ -814,8 +820,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         """Cross-site requests: Origin must be exactly this server, and the
         custom header, which a cross-site page cannot send without a CORS
         preflight that is never approved, must be present."""
-        origin = self.headers.get("Origin")
-        if origin != "%s://%s" % (self.scheme(), self.headers.get("Host")):
+        origin = (self.headers.get("Origin") or "").lower()
+        if origin != "%s://%s" % (self.scheme(), (self.headers.get("Host") or "").lower()):
             raise HTTPError(403, "Cross-origin request refused")
         if self.headers.get(CSRF_HEADER) != "ckproxy-web":
             raise HTTPError(403, "Missing %s header" % CSRF_HEADER)
@@ -837,7 +843,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def read_body(self):
         length = self.headers.get("Content-Length")
-        if length is None or not length.isdigit():
+        if length is None or not is_digits(length):
             raise HTTPError(411, "Content-Length required")
         if int(length) > MAX_BODY:
             raise HTTPError(413, "Request too large")
@@ -1363,6 +1369,7 @@ class App:
         self.applier = Applier(settings)
         self.pool_tester = PoolTester()
         self.changes_path = os.path.join(settings.state_dir, "pools-changed.json")
+        self.changes_lock = threading.Lock()
         self.refused_log = {}
         self.refused_hour = (0, 0)
         self.routes = {}
@@ -1479,8 +1486,9 @@ class App:
         return change if isinstance(change, dict) and not change.get("acknowledged") else None
 
     def record_change(self, source):
-        write_file_atomic(self.changes_path, json.dumps(
-            {"time": time.time(), "source": source, "acknowledged": False}).encode(), 0o600)
+        with self.changes_lock:
+            write_file_atomic(self.changes_path, json.dumps(
+                {"time": time.time(), "source": source, "acknowledged": False}).encode(), 0o600)
 
     def check_pools(self, body):
         """Validate the editor's pools without saving: per pool errors, the
@@ -1552,10 +1560,12 @@ class App:
 
     @route("POST", "/api/changes/ack")
     def api_changes_ack(self, h, body):
-        change = self.last_change()
-        if change:
-            change["acknowledged"] = True
-            write_file_atomic(self.changes_path, json.dumps(change).encode(), 0o600)
+        # Locked so that a change recorded meanwhile is not marked as seen
+        with self.changes_lock:
+            change = self.last_change()
+            if change:
+                change["acknowledged"] = True
+                write_file_atomic(self.changes_path, json.dumps(change).encode(), 0o600)
         h.send_json(200, {"ok": True})
 
 

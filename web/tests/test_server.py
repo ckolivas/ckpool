@@ -104,6 +104,10 @@ class OpenServerTest(Base):
         status, _, _ = self.s.request("POST", "/api/logout", {}, headers={
             "Host": "localhost:%d" % self.s.port, "Origin": "http://localhost:%d" % self.s.port})
         self.assertEqual(status, 200)
+        # Host names are case insensitive; browsers send Origin in lower case
+        status, _, _ = self.s.request("POST", "/api/logout", {}, headers={
+            "Host": "LocalHost:%d" % self.s.port, "Origin": "http://localhost:%d" % self.s.port})
+        self.assertEqual(status, 200)
 
     def test_body_limits(self):
         conn = self.s.connection()
@@ -119,6 +123,15 @@ class OpenServerTest(Base):
         status, _, _ = self.s.request("POST", "/api/login", headers={"Content-Length": None},
                                       body=None)
         self.assertIn(status, (200, 411))
+        # Digits other than ASCII ones are refused, not a server error
+        conn = self.s.connection()
+        conn.putrequest("POST", "/api/login")
+        conn.putheader("Origin", self.s.origin)
+        conn.putheader("X-Requested-By", "ckproxy-web")
+        conn.putheader("Content-Length", "\u00b2")
+        conn.endheaders()
+        self.assertEqual(conn.getresponse().status, 411)
+        conn.close()
         for raw in (b"not json", b"[1]"):
             conn = self.s.connection()
             conn.request("POST", "/api/login", body=raw, headers={
@@ -212,7 +225,8 @@ class TokenTest(Base):
         self.s.login()
         expiry, mac = self.s.cookie.split("=", 1)[1].split(".")
         for value in ("%d.%s" % (int(expiry) + 1000, mac), "%s.%s" % (expiry, "0" * 64),
-                      "garbage", "", "%s." % expiry, "99999999999999999999.%s" % mac):
+                      "garbage", "", "%s." % expiry, "99999999999999999999.%s" % mac,
+                      "\u00b2.%s" % mac):
             self.s.cookie = "ckproxy=" + value
             self.assertEqual(self.s.request("GET", "/api/status")[0], 401, value)
         expired = int(time.time()) - 1

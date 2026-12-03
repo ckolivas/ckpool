@@ -1,6 +1,7 @@
 """Shared test helpers: load ckproxy-web.py as a module and fake ckproxy's
 control sockets."""
 
+import errno
 import importlib.util
 import logging
 import os
@@ -135,14 +136,16 @@ class TestServer:
         self.tmp = short_tempdir()
         d = self.tmp.name
         self.sockdir = os.path.join(d, "run")
-        os.mkdir(self.sockdir)
+        # ckproxy refuses a socket directory others can write to, whatever
+        # the umask
+        os.mkdir(self.sockdir, 0o700)
+        os.chmod(self.sockdir, 0o700)
         static = os.path.join(d, "static")
         os.mkdir(static)
         for name in ("index.html", "app.js", "style.css"):
             with open(os.path.join(static, name), "w") as f:
                 f.write("<!-- %s -->" % name)
-        self.port = free_port()
-        settings = {"port": self.port, "bind": "127.0.0.1", "sockdir": self.sockdir,
+        settings = { "bind": "127.0.0.1", "sockdir": self.sockdir,
                     "static_dir": static, "state_dir": os.path.join(d, "state"),
                     "proxy_conf": os.path.join(d, "proxy", "ckproxy.conf"),
                     "logfile": os.path.join(d, "ckproxy.log"), "internet": internet}
@@ -157,9 +160,18 @@ class TestServer:
             cert, key = make_cert(d)
             settings["tls_cert"], settings["tls_key"] = cert, key
         settings.update(overrides)
-        self.settings = web.Settings(None, settings)
-        self.app = web.App(self.settings, start_poller=False)
-        self.server = web.Server(self.settings, self.app)
+        # Another process can take the free port before the server binds it
+        for attempt in range(5):
+            self.port = free_port()
+            settings["port"] = self.port
+            self.settings = web.Settings(None, settings)
+            self.app = web.App(self.settings, start_poller=False)
+            try:
+                self.server = web.Server(self.settings, self.app)
+                break
+            except OSError as e:
+                if e.errno != errno.EADDRINUSE or attempt == 4:
+                    raise
         self.server.start()
         self.procs = []
         self.cookie = None
