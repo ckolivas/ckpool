@@ -35,6 +35,7 @@ import socket
 import ssl
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -1080,6 +1081,264 @@ def cert_days_left(path):
         return None
 
 
+# ---------------------------------------------------------------------------
+# Applying pool changes
+#
+# One apply at a time, so a second save cannot overwrite the backup with a
+# config that is still being tried. The new config must pass ckproxy's own
+# --testconfig before it is installed; then ckproxy is told to shut down and
+# systemd starts it again with the new config. ckpool's own "restart"
+# handover is not used: it forks the new process from the old, and under
+# systemd the new one goes with the old one's control group.
+#
+# A config can pass --testconfig and still fail at startup, most likely
+# because its listen port is taken. ckproxy does not exit then: it retries
+# the bind every 5 seconds while its other sockets answer as usual. Only the
+# connector waits for every listen socket to bind before it answers, so a new
+# main.pid and a connector that answers ping is what "came back" means.
+# ---------------------------------------------------------------------------
+
+class ApplyError(Exception):
+    def __init__(self, code, message, detail=None):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.detail = detail
+
+
+def _fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_file_atomic(path, data, mode=0o640):
+    """Write data to path through a temp file in the same directory."""
+    directory = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix="." + os.path.basename(path) + ".",
+                               suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            os.fchmod(f.fileno(), mode)
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+    _fsync_dir(directory)
+
+
+def pool_summary(doc):
+    """The pools of a config for the log: urls and users, never passwords."""
+    return ", ".join("%s as %s" % (e.get("url"), e.get("auth"))
+                     for e in doc.get("proxy") or [] if isinstance(e, dict)) or "none"
+
+
+class Applier:
+    def __init__(self, settings):
+        self.settings = settings
+        self.lock = threading.Lock()
+
+    @property
+    def backup_path(self):
+        return self.settings.proxy_conf + ".bak"
+
+    def main_pid(self):
+        try:
+            with open(os.path.join(self.settings.sockdir, "main.pid")) as f:
+                return f.read().strip() or None
+        except OSError:
+            return None
+
+    def healthy(self):
+        """ckproxy is up with every listen port bound."""
+        try:
+            ckp_command(self.settings.sockdir, "connector", "ping", timeout=1.0)
+            return True
+        except CkproxyError:
+            return False
+
+    def wait_restarted(self, old_pid, timeout):
+        """Wait for a ckproxy other than old_pid to come up and stay up."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            pid = self.main_pid()
+            if pid and pid != old_pid and self.healthy():
+                # Still the same process, still bound, a moment later
+                time.sleep(2)
+                if self.main_pid() == pid and self.healthy():
+                    return pid
+            time.sleep(0.25)
+        return None
+
+    def restart(self):
+        """Ask ckproxy to exit for systemd to start again. Returns the pid
+        that was running, or None if none was."""
+        pid = self.main_pid()
+        try:
+            ckp_command(self.settings.sockdir, "listener", "shutdown", timeout=5.0)
+        except CkproxyDown:
+            # Not running, or already restarting: systemd starts it anyway
+            pass
+        return pid
+
+    def test_config(self, path, doc):
+        """Run ckproxy's own config check on path."""
+        try:
+            proc = subprocess.run([self.settings.ckproxy, "-T", "-c", path],
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise ApplyError(500, "Could not run %s -T: %s" % (self.settings.ckproxy, e)) from None
+        if proc.returncode == 0:
+            return
+        # Its log lines, without the settings dump, and no passwords
+        lines = [l for l in proc.stdout.decode("utf-8", "replace").splitlines()
+                 if l.startswith("[")] or ["exit status %d" % proc.returncode]
+        text = "\n".join(lines[:20])
+        for entry in doc.get("proxy") or []:
+            password = entry.get("pass") if isinstance(entry, dict) else None
+            if isinstance(password, str) and len(password) >= 4:
+                text = text.replace(password, "****")
+        raise ApplyError(400, "ckproxy rejected the new config", text)
+
+    def apply(self, version, pools, listen_port, source):
+        if not self.lock.acquire(blocking=False):
+            raise ApplyError(409, "Another change is being applied, try again when it finishes")
+        try:
+            return self._apply(version, pools, listen_port, source)
+        finally:
+            self.lock.release()
+
+    def _apply(self, version, pools, listen_port, source):
+        s = self.settings
+        try:
+            doc, current = load_config(s.proxy_conf)
+        except (OSError, ValueError) as e:
+            raise ApplyError(500, "Cannot read the current config: %s" % e) from None
+        if version != current:
+            raise ApplyError(409, "ckproxy.conf changed since you loaded it. Reload the page "
+                                  "and make your changes again.")
+        try:
+            new = build_config(doc, pools, listen_port)
+        except ValueError as e:
+            raise ApplyError(400, str(e)) from None
+        data = dump_config(new)
+        directory = os.path.dirname(s.proxy_conf)
+        fd, tmp = tempfile.mkstemp(dir=directory, prefix=".ckproxy.conf.", suffix=".new")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                os.fchmod(f.fileno(), 0o640)
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            self.test_config(tmp, new)
+            with open(s.proxy_conf, "rb") as f:
+                write_file_atomic(self.backup_path, f.read())
+            os.replace(tmp, s.proxy_conf)
+            _fsync_dir(directory)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+            raise
+        log.warning("Pools changed from %s: %s (was: %s)", source, pool_summary(new),
+                    pool_summary(doc))
+        old_pid = self.restart()
+        pid = self.wait_restarted(old_pid, s.apply_timeout)
+        if pid:
+            log.warning("ckproxy restarted with the new pools (pid %s)", pid)
+            return {"ok": True, "message": "Saved. ckproxy restarted with the new pools."}
+        # Roll back to the config that was running
+        log.error("ckproxy did not come back within %d seconds with the pools from %s; "
+                  "restoring the previous config", s.apply_timeout, source)
+        with open(self.backup_path, "rb") as f:
+            write_file_atomic(s.proxy_conf, f.read())
+        failed_pid = self.restart()
+        if self.wait_restarted(failed_pid, s.apply_timeout):
+            log.warning("ckproxy restarted with the previous config")
+            raise ApplyError(502, "ckproxy did not start with the new config, so the previous "
+                                  "one was restored and is running again. Check the log: the "
+                                  "listen port may be in use.")
+        log.error("ckproxy did not come back with the previous config either")
+        raise ApplyError(502, "ckproxy did not start with the new config, and has not come "
+                              "back with the previous one either. Check the log and "
+                              "'systemctl status ckproxy'.")
+
+
+class PoolTester:
+    """Connection tests, one at a time and at most one every 2 seconds, so
+    they cannot tie up the server or scan a network quickly."""
+
+    TIMEOUT = 5.0
+    INTERVAL = 2.0
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.last = -self.INTERVAL
+
+    def test(self, url):
+        info = parse_pool_url(url)
+        if not self.lock.acquire(blocking=False):
+            raise HTTPError(429, "Another connection test is running")
+        try:
+            wait = self.last + self.INTERVAL - time.monotonic()
+            if wait > 0:
+                raise HTTPError(429, "Wait a moment before testing again")
+            try:
+                return self._test(info)
+            finally:
+                self.last = time.monotonic()
+        finally:
+            self.lock.release()
+
+    def _test(self, info):
+        where = "%s:%d" % (info["host"], info["port"])
+        try:
+            sock = socket.create_connection((info["host"], info["port"]), timeout=self.TIMEOUT)
+        except OSError as e:
+            return {"ok": False, "message": "Could not connect to %s: %s" % (
+                where, e.strerror or e)}
+        with sock:
+            if info["sv2"]:
+                # The SV2 handshake is encrypted; reaching it is all this checks
+                return {"ok": True, "message": "Connected to %s. The SV2 handshake and its "
+                                                "authority key are checked when ckproxy "
+                                                "connects." % where}
+            deadline = time.monotonic() + self.TIMEOUT
+            try:
+                sock.sendall(b'{"id": 1, "method": "mining.subscribe", '
+                             b'"params": ["ckproxy-web"]}\n')
+                buf = b""
+                while b"\n" not in buf and len(buf) < 16384:
+                    sock.settimeout(max(0.01, deadline - time.monotonic()))
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+            except OSError as e:
+                return {"ok": False, "message": "Connected to %s but got no stratum reply: %s"
+                        % (where, e.strerror or e)}
+        try:
+            reply = json.loads(buf.split(b"\n", 1)[0])
+            ok = isinstance(reply, dict) and reply.get("result") is not None and \
+                not reply.get("error")
+        except ValueError:
+            ok = False
+        if ok:
+            return {"ok": True, "message": "%s answered a stratum subscribe." % where}
+        return {"ok": False, "message": "Connected to %s but it did not answer as a stratum "
+                                        "pool." % where}
+
+
 class App:
     def __init__(self, settings, start_poller=True):
         self.settings = settings
@@ -1087,6 +1346,9 @@ class App:
         self.token_hash = read_token_hash(settings.token_hash) if settings.token else None
         self.logins = RateLimit()
         self.poller = Poller(settings)
+        self.applier = Applier(settings)
+        self.pool_tester = PoolTester()
+        self.changes_path = os.path.join(settings.state_dir, "pools-changed.json")
         self.refused_log = {}
         self.refused_hour = (0, 0)
         self.routes = {}
@@ -1164,6 +1426,7 @@ class App:
         out["clients"] = len(snap.get("clients") or [])
         out["mode"] = self.settings.mode()
         out["cert_warning"] = self.cert_warning()
+        out["changed"] = self.last_change()
         out["now"] = time.time()
         h.send_json(200, out)
 
@@ -1189,6 +1452,97 @@ class App:
             # Drop the partial first line
             data = data.partition(b"\n")[2]
         h.send_json(200, {"path": path, "text": data.decode("utf-8", "replace")})
+
+    # Pools
+
+    def last_change(self):
+        """The unacknowledged pool change, for the banner."""
+        try:
+            with open(self.changes_path) as f:
+                change = json.load(f)
+        except (OSError, ValueError):
+            return None
+        return change if isinstance(change, dict) and not change.get("acknowledged") else None
+
+    def record_change(self, source):
+        write_file_atomic(self.changes_path, json.dumps(
+            {"time": time.time(), "source": source, "acknowledged": False}).encode(), 0o600)
+
+    def check_pools(self, body):
+        """Validate the editor's pools without saving: per pool errors, the
+        protocol and authority key of each, and downgrade warnings."""
+        pools = body.get("pools")
+        if not isinstance(pools, list) or not pools:
+            raise HTTPError(400, "At least one pool is required")
+        if len(pools) > 64:
+            raise HTTPError(400, "Too many pools")
+        errors, infos, out = [], [], []
+        for entry in pools:
+            try:
+                if not isinstance(entry, dict):
+                    raise ValueError("Malformed pool entry")
+                info = check_pool_entry(entry)
+                errors.append(None)
+                infos.append(info)
+                out.append({"protocol": "SV2" if info["sv2"] else "SV1", "key": info["key"],
+                            "host": info["host"], "port": info["port"]})
+            except ValueError as e:
+                errors.append(str(e))
+                out.append(None)
+        warnings = downgrade_warnings(infos) if all(e is None for e in errors) else []
+        if infos and not any(i["sv2"] for i in infos):
+            warnings.append("No pool uses Stratum V2. Stratum V1 connections are unencrypted "
+                            "and unauthenticated, so their work can be hijacked on the way.")
+        return {"ok": all(e is None for e in errors), "errors": errors, "pools": out,
+                "warnings": warnings}
+
+    @route("GET", "/api/pools")
+    def api_pools(self, h, body):
+        try:
+            doc, version = load_config(self.settings.proxy_conf)
+        except (OSError, ValueError) as e:
+            raise HTTPError(500, "Cannot read %s: %s" % (self.settings.proxy_conf, e)) from None
+        h.send_json(200, {"version": version, "pools": config_pools(doc),
+                          "listen": config_listen(doc), "path": self.settings.proxy_conf})
+
+    @route("POST", "/api/pools/check")
+    def api_pools_check(self, h, body):
+        h.send_json(200, self.check_pools(body))
+
+    @route("POST", "/api/pools")
+    def api_pools_save(self, h, body):
+        check = self.check_pools(body)
+        if not check["ok"]:
+            return h.send_json(400, dict(check, error="Fix the pools marked in red first"))
+        listen_port = body.get("listen_port")
+        version = body.get("version")
+        if not isinstance(version, str):
+            raise HTTPError(400, "Missing config version")
+        source = h.client_address[0]
+        try:
+            result = self.applier.apply(version, body["pools"], listen_port, source)
+        except ApplyError as e:
+            return h.send_json(e.code, {"error": e.message, "detail": e.detail})
+        finally:
+            self.poller.wake.set()
+        self.record_change(source)
+        h.send_json(200, result)
+
+    @route("POST", "/api/pooltest")
+    def api_pooltest(self, h, body):
+        try:
+            result = self.pool_tester.test(body.get("url"))
+        except ValueError as e:
+            raise HTTPError(400, str(e)) from None
+        h.send_json(200, result)
+
+    @route("POST", "/api/changes/ack")
+    def api_changes_ack(self, h, body):
+        change = self.last_change()
+        if change:
+            change["acknowledged"] = True
+            write_file_atomic(self.changes_path, json.dumps(change).encode(), 0o600)
+        h.send_json(200, {"ok": True})
 
 
 def main():
