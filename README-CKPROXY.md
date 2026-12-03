@@ -4,7 +4,8 @@
 
 ```bash
 wget https://api.bitbucket.org/2.0/repositories/ckolivas/ckpool/src/master/scripts/install-ckproxy.sh
-sudo scripts/install-ckproxy.sh
+chmod +x install-ckproxy.sh
+sudo ./install-ckproxy.sh
 ```
 
 This will download the latest ckpool source code, install the required build
