@@ -249,6 +249,15 @@ class TokenTest(Base):
             self.assertFalse(web.token_matches(bad, h))
 
 
+class DualStackTest(unittest.TestCase):
+    def test_ipv4_clients_recorded_unwrapped(self):
+        s = TestServer(token="0123456789abcdef0123456789abcdef", bind="::")
+        self.addCleanup(s.close)
+        self.assertEqual(s.server.sock.family, socket.AF_INET6)
+        s.login("wrong")
+        self.assertEqual(list(s.app.logins.failures), ["127.0.0.1"])
+
+
 class SourceFilterTest(Base):
     def test_refused_before_anything(self):
         orig = web.source_allowed

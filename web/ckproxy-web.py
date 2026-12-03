@@ -760,14 +760,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
     timeout = REQUEST_DEADLINE
 
     def log_message(self, fmt, *args):
-        log.debug("%s %s", self.client_address[0], fmt % args)
+        log.debug("%s %s", self.source, fmt % args)
 
     def log_error(self, fmt, *args):
-        log.info("%s %s", self.client_address[0], fmt % args)
+        log.info("%s %s", self.source, fmt % args)
 
     @property
     def app(self):
         return self.server.app
+
+    @property
+    def source(self):
+        """The client address as people write it: IPv4 clients of the dual
+        stack socket arrive as ::ffff:a.b.c.d."""
+        addr = self.client_address[0]
+        try:
+            return str(source_ip(addr))
+        except ValueError:
+            return addr
 
     # Responses
 
@@ -1136,9 +1146,13 @@ def write_file_atomic(path, data, mode=0o640):
 
 
 def pool_summary(doc):
-    """The pools of a config for the log: urls and users, never passwords."""
-    return ", ".join("%s as %s" % (e.get("url"), e.get("auth"))
-                     for e in doc.get("proxy") or [] if isinstance(e, dict)) or "none"
+    """The pools and listen addresses of a config for the log: urls and
+    users, never passwords."""
+    pools = ", ".join("%s as %s" % (e.get("url"), e.get("auth"))
+                      for e in doc.get("proxy") or [] if isinstance(e, dict)) or "none"
+    listen = config_listen(doc)
+    return "%s; miners on %s" % (pools, ", ".join(str(u) for u in listen.get("urls") or
+                                                  ["%s:%s" % (listen["host"], listen["port"])]))
 
 
 class Applier:
@@ -1397,7 +1411,7 @@ class App:
 
     @route("POST", "/api/login", public=True)
     def api_login(self, h, body):
-        addr = h.client_address[0]
+        addr = h.source
         if not self.settings.token:
             return h.send_json(200, {"authenticated": True})
         if self.logins.blocked(addr):
@@ -1518,7 +1532,7 @@ class App:
         version = body.get("version")
         if not isinstance(version, str):
             raise HTTPError(400, "Missing config version")
-        source = h.client_address[0]
+        source = h.source
         try:
             result = self.applier.apply(version, body["pools"], listen_port, source)
         except ApplyError as e:
