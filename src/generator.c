@@ -202,6 +202,10 @@ struct proxy_instance {
 	tv_t total_last_decay;
 
 	bool no_params; /* Doesn't want any parameters on subscribe */
+	/* SV1 upstream: the version bits the pool lets us roll (BIP310), from
+	 * mining.configure or mining.set_version_mask. Zero if it refused. */
+	uint32_t version_mask;
+	bool version_warned; /* Logged a share it cannot take */
 
 	bool global;	/* Part of the global list of proxies */
 	bool disabled; /* Subproxy no longer to be used */
@@ -724,12 +728,21 @@ static char *next_proxy_line(connsock_t *cs, proxy_instance_t *proxi)
 	return buf;
 }
 
-/* For appending a line to the proxy recv list */
-static void append_proxy_line(proxy_instance_t *proxi, const char *buf)
+/* For appending a line to the proxy recv list, which takes buf */
+static void append_proxy_line(proxy_instance_t *proxi, char *buf)
 {
 	char_entry_t *char_t = ckalloc(sizeof(char_entry_t));
-	char_t->buf = strdup(buf);
+	char_t->buf = buf;
 	DL_APPEND(proxi->recvd_lines, char_t);
+}
+
+/* Drop lines left from an earlier connection */
+static void clear_proxy_lines(proxy_instance_t *proxi)
+{
+	char *buf;
+
+	while ((buf = cached_proxy_line(proxi)))
+		free(buf);
 }
 
 /* Get a new line from the connsock and return a copy of it */
@@ -790,7 +803,10 @@ retry:
 		parsed = false;
 	}
 	if (!parsed) {
-		if (++retries < 3) {
+		/* Allow for the replies to mining.configure, which may
+		 * include mining.set_version_mask, and other notifications
+		 * such as a banner or the difficulty. */
+		if (++retries < 8) {
 			/* We don't want this response so put it on the proxy
 			 * recvd list to be parsed later */
 			append_proxy_line(proxi, buf);
@@ -873,7 +889,37 @@ static bool subscribe_stratum(connsock_t *cs, proxy_instance_t *proxi)
 	yyjson_mut_doc *req;
 	bool ret = false;
 
+	/* Each new connection tries mining.configure and the subscribe
+	 * parameters again, so one failed attempt doesn't leave the pool
+	 * without version rolling for good. */
+	proxi->no_params = false;
 retry:
+	clear_proxy_lines(proxi);
+	__atomic_store_n(&proxi->version_mask, 0, __ATOMIC_RELAXED);
+	__atomic_store_n(&proxi->version_warned, false, __ATOMIC_RELAXED);
+	/* Ask for version rolling (BIP310) first: miners downstream are
+	 * offered it, and a pool that has not agreed to it rejects their shares
+	 * as above target. Its reply is handled by parse_method wherever it
+	 * arrives, and a pool that ignores it is not waited for. Not retried
+	 * with a pool that refused the parameters to subscribe. */
+	if (!proxi->no_params && ckpool.version_mask) {
+		char mask[12];
+
+		sprintf(mask, "%08x", ckpool.version_mask);
+		req = yyjson_mut_pack("{s:s,s:s,s:[[s]{s:s,s:i}]}",
+				      "id", "configure",
+				      "method", "mining.configure",
+				      "params", "version-rolling",
+				      "version-rolling.mask", mask,
+				      "version-rolling.min-bit-count", 2);
+		ret = send_yyjson_msg(cs, req);
+		yyjson_mut_doc_free(req);
+		if (!ret) {
+			LOGNOTICE("Proxy %d:%d %s failed to send configure in subscribe_stratum",
+				   proxi->id, proxi->subid, proxi->url);
+			goto out;
+		}
+	}
 	/* Attempt to connect with the client description g*/
 	if (!proxi->no_params) {
 		req = yyjson_mut_pack("{s:i,s:s,s:[s]}",
@@ -2062,6 +2108,45 @@ static void send_notify(proxy_instance_t *proxi, notify_instance_t *ni)
 	send_diff(proxi);
 }
 
+/* Take the version bits an SV1 pool lets us roll, as hex, limited to the
+ * ones offered to our own miners. */
+static bool parse_version_mask(proxy_instance_t *proxi, yyjson_val *mask_val)
+{
+	const char *mask = yyjson_get_str(mask_val);
+	uint32_t vmask;
+
+	if (!mask || strlen(mask) > 8 || !strlen(mask) || !validhex(mask) ||
+	    sscanf(mask, "%x", &vmask) != 1) {
+		LOGNOTICE("Proxy %d:%d %s sent an invalid version mask",
+			  proxi->id, proxi->subid, proxi->url);
+		return false;
+	}
+	vmask &= ckpool.version_mask;
+	__atomic_store_n(&proxi->version_mask, vmask, __ATOMIC_RELAXED);
+	__atomic_store_n(&proxi->version_warned, false, __ATOMIC_RELAXED);
+	LOGINFO("Proxy %d:%d %s version rolling mask %08x", proxi->id, proxi->subid,
+		proxi->url, vmask);
+	return true;
+}
+
+/* The pool's reply to mining.configure: {"version-rolling": true,
+ * "version-rolling.mask": "1fffe000"} if it agreed to version rolling. */
+static void parse_configure(proxy_instance_t *proxi, yyjson_val *val)
+{
+	yyjson_val *res_val = yyjson_obj_get(val, "result");
+
+	if (yyjson_is_true(yyjson_obj_get(res_val, "version-rolling")) &&
+	    parse_version_mask(proxi, yyjson_obj_get(res_val, "version-rolling.mask")) &&
+	    __atomic_load_n(&proxi->version_mask, __ATOMIC_RELAXED))
+		return;
+	__atomic_store_n(&proxi->version_mask, 0, __ATOMIC_RELAXED);
+	if (!proxi->subid) {
+		LOGWARNING("Proxy %d %s does not support version rolling: shares from miners "
+			   "that roll version bits (most ASICs) will be rejected by it",
+			   proxi->id, proxi->url);
+	}
+}
+
 static bool parse_method(proxy_instance_t *proxi, const char *msg)
 {
 	yyjson_val *val, *method, *err_val, *params;
@@ -2086,9 +2171,15 @@ static bool parse_method(proxy_instance_t *proxi, const char *msg)
 
 	method = yyjson_obj_get(val, "method");
 	if (!method) {
+		yyjson_val *id = yyjson_obj_get(val, "id");
+
+		/* The reply to our mining.configure */
+		if (yyjson_is_str(id) && !strcmp(yyjson_get_str(id), "configure")) {
+			parse_configure(proxi, val);
+			ret = true;
 		/* Likely a share, look for harmless unhandled methods in
 		 * pool response */
-		if (strstr(msg, "mining.suggest")) {
+		} else if (strstr(msg, "mining.suggest")) {
 			LOGINFO("Unhandled suggest_diff from proxy %d:%s", proxi->id, proxi->url);
 			ret = true;
 		} else
@@ -2136,6 +2227,11 @@ static bool parse_method(proxy_instance_t *proxi, const char *msg)
 
 	if (cmdmatch(buf, "client.reconnect")) {
 		ret = parse_reconnect(proxi, params);
+		goto out;
+	}
+
+	if (cmdmatch(buf, "mining.set_version_mask")) {
+		ret = parse_version_mask(proxi, yyjson_arr_get(params, 0));
 		goto out;
 	}
 
@@ -2642,6 +2738,7 @@ static void *proxy_send(void __maybe_unused *arg)
 	while (42) {
 		int proxyid = 0, subid = 0;
 		int64_t share_id = 0;
+		uint32_t version_mask = 0, pool_mask;
 		proxy_instance_t *proxy, *subproxy;
 		yyjson_mut_val *root, *sroot, *jobid;
 		int64_t client_id = 0, id;
@@ -2727,6 +2824,27 @@ static void *proxy_send(void __maybe_unused *arg)
 				yyjson_mut_get_str(yyjson_mut_obj_get(sroot, "nonce")),
 				"id", share_id,
 				"method", "mining.submit");
+		/* The miner's rolled version bits, as BIP310's sixth parameter.
+		 * Without them the pool hashes a different header. Sent on
+		 * every share, zero included, once the pool has agreed to
+		 * version rolling. */
+		yyjson_mut_obj_get_uint32(&version_mask, sroot, "version_mask");
+		pool_mask = __atomic_load_n(&subproxy->version_mask, __ATOMIC_RELAXED);
+		if (!(version_mask & ~pool_mask)) {
+			if (pool_mask) {
+				char vbits[12];
+
+				sprintf(vbits, "%08x", version_mask);
+				yyjson_mut_arr_add_strcpy(doc, yyjson_mut_obj_get(root, "params"),
+							  vbits);
+			}
+		} else if (!__atomic_exchange_n(&subproxy->version_warned, true,
+						__ATOMIC_RELAXED)) {
+			LOGWARNING("Proxy %d:%d %s has not agreed to version bits %08x, so "
+				   "shares using them will be rejected",
+				   subproxy->id, subproxy->subid, subproxy->url,
+				   version_mask);
+		}
 		yyjson_mut_doc_set_root(doc, root);
 		add_yyjson_msgq(&csmsgq, subproxy, doc);
 		send_json_msgq(gdata, &csmsgq);
