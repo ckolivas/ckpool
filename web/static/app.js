@@ -289,16 +289,19 @@ function renderStatus(s) {
       el("td", {}, number(u.rejected)));
   });
   setRows($("upstreams"), rows, s.up ? "No upstream pool connected yet" : "ckproxy is not running", 9);
-  renderBlock(s.up ? info : {});
+  const active = (s.upstreams || []).find((u) => u.active);
+  renderBlock(s.up ? info : {}, active ? active.url : null);
   $("fetched").textContent = s.fetched ? "Updated " + new Date(s.fetched * 1000).toLocaleTimeString() : "";
 }
 
-function renderBlock(info) {
-  const b = info.block;
+function renderBlock(info, activeUrl) {
+  // Only a job read from the pool in use, not one from before a switch
+  const b = info.block && info.block.url === activeUrl ? info.block : null;
   const note = $("block-note");
   $("block").hidden = !b;
   note.hidden = !!b;
-  note.textContent = info.block_error || "Waiting for a job from ckproxy";
+  note.textContent = (info.block && !b) || !info.block_error ? "Waiting for a job from ckproxy"
+                                                             : info.block_error;
   if (!b) return;
   $("block-height").textContent = b.height === null ? "-" : String(b.height);
   $("block-diff").textContent = si(b.difficulty);

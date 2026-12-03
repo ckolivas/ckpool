@@ -119,15 +119,41 @@ class DecodeTest(unittest.TestCase):
         self.assertEqual(web.decode_output_script(bytes.fromhex(odd), "main"), {"script": odd})
 
     def test_networks(self):
-        for auth, network in (("bc1qabc.rig", "main"), ("1abc", "main"), ("3abc", "main"),
-                              ("tb1qabc", "test"), ("mabc", "test"), ("2abc", "test"),
-                              ("bcrt1qabc.x", "regtest"), ("someuser.worker", "main"),
-                              (None, "main")):
+        h160 = bytes(range(20))
+        cases = [
+            (OURS + ".rig", "main"),
+            ("1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2", "main"),
+            ("3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy", "main"),
+            # BIP173 testnet vector, upper case is valid bech32 too
+            ("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx", "test"),
+            ("TB1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KXPJZSX.x", "test"),
+            (web.base58check(0x6f, h160), "test"),
+            (web.base58check(0xc4, h160) + ".rig", "test"),
+            (web.segwit_address("bcrt", 0, h160) + ".x", "regtest"),
+            (web.segwit_address("bcrt", 1, bytes(32)), "regtest"),
+            # Account names, and things that only look like addresses
+            ("miner.rig1", "main"), ("Mike.s19", "main"), ("nick", "main"), ("2fast", "main"),
+            ("tb1qabc", "main"), ("bcrt1qabc.x", "main"), ("someuser.worker", "main"),
+            ("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsy", "main"),
+            ("Tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx", "main"),
+            (web.base58check(0x6f, h160)[:-1] + "z", "main"),
+            (web.base58check(0x6f, h160 + b"\0"), "main"),
+            ("m" * 200, "main"), (None, "main"), ("", "main"),
+        ]
+        for auth, network in cases:
             self.assertEqual(web.address_network(auth), network, auth)
 
     def test_difficulty(self):
         self.assertAlmostEqual(web.nbits_difficulty("1d00ffff"), 1.0)
         self.assertAlmostEqual(web.nbits_difficulty("1701f0a3") / 1e12, 145.0889, places=3)
+        # Only 4 bytes of hex: a longer one would take forever to raise to
+        for bad in ("ff" * 64, "1d00ff", "1d00ffzz", ""):
+            with self.assertRaises(ValueError):
+                web.nbits_difficulty(bad)
+        sub, notify = coinbase_job()
+        notify[6] = "ff" * 64
+        with self.assertRaises(ValueError):
+            web.decode_job(sub, notify)
 
     def test_height(self):
         self.assertEqual(web.coinbase_height(bytes.fromhex("0383ee0e")), 978563)
@@ -186,6 +212,16 @@ class NetworkTest(unittest.TestCase):
         self.assertLess(ms, 1000)
         self.assertIsNone(web.tcp_connect_ms("127.0.0.1", free_port()))
         self.assertIsNone(web.tcp_connect_ms("no-such-host.invalid", 3333))
+
+    def test_latency_timeout_is_overall(self):
+        # Several addresses that never answer share one timeout
+        real = web.socket.getaddrinfo
+        blackhole = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", 3333))
+        web.socket.getaddrinfo = lambda *a, **k: [blackhole] * 4
+        self.addCleanup(setattr, web.socket, "getaddrinfo", real)
+        start = time.monotonic()
+        self.assertIsNone(web.tcp_connect_ms("pool.example", 3333, timeout=0.6))
+        self.assertLess(time.monotonic() - start, 1.5)
 
     def test_fetch_job(self):
         pool = FakeStratum()
@@ -289,6 +325,14 @@ class PoolInfoTest(unittest.TestCase):
         self.assertIsNone(info.snapshot["block"])
         self.assertFalse(self.pool.received)
 
+    def test_not_wanted_at_boot(self):
+        # monotonic() starts near zero at boot: nobody has looked yet then
+        info = web.PoolInfo(self.settings(), FakePoller([]))
+        self.assertFalse(info.wanted_recently(1.0))
+        info.wanted = 0.5
+        self.assertTrue(info.wanted_recently(1.0))
+        self.assertFalse(info.wanted_recently(0.5 + web.POOLINFO_IDLE))
+
     def test_only_while_wanted(self):
         url = "127.0.0.1:%d" % self.pool.port
         info = web.PoolInfo(self.settings(), FakePoller([{"url": url, "active": True}]))
@@ -302,6 +346,29 @@ class PoolInfoTest(unittest.TestCase):
                 break
             time.sleep(0.1)
         self.assertEqual(info.snapshot["block"]["height"], 978563)
+
+
+class ActiveChangeTest(unittest.TestCase):
+    def test_pool_switch_wakes_pool_info(self):
+        s = TestServer()
+        self.addCleanup(s.close)
+        stats = {"proxy": [
+            {"id": 0, "url": "a.example:3333", "auth": "x", "alive": True, "disabled": False},
+            {"id": 1, "url": "b.example:3333", "auth": "x", "alive": True, "disabled": False}]}
+        s.fake("stratifier", lambda m: json.dumps(
+            {"poolstats": {}, "proxyinfo {}": {}, "workers": {"workers": []},
+             "clients": {"clients": []}}.get(m, {})))
+        s.fake("generator", lambda m: json.dumps(stats))
+        wake = s.app.poolinfo.wake
+        s.app.poller.poll_once()
+        self.assertTrue(wake.is_set())
+        wake.clear()
+        s.app.poller.poll_once()
+        self.assertFalse(wake.is_set())
+        # Failover to the second pool
+        stats["proxy"][0]["alive"] = False
+        s.app.poller.poll_once()
+        self.assertTrue(wake.is_set())
 
 
 class StatusTest(unittest.TestCase):
@@ -318,11 +385,11 @@ class StatusTest(unittest.TestCase):
         s.app.poller.poll_once()
         # Its own short lived subscribe is not a miner; anything authorised is
         self.assertEqual([c["id"] for c in s.app.poller.snapshot["clients"]], [1, 3])
-        self.assertEqual(s.app.poolinfo.wanted, 0.0)
+        self.assertIsNone(s.app.poolinfo.wanted)
         status, _, val = s.request("GET", "/api/status")
         self.assertEqual(status, 200)
         self.assertIn("poolinfo", val)
-        self.assertGreater(s.app.poolinfo.wanted, 0)
+        self.assertIsNotNone(s.app.poolinfo.wanted)
 
 
 if __name__ == "__main__":

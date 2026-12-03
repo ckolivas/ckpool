@@ -565,9 +565,13 @@ def tcp_connect_ms(host, port, timeout=5.0):
         addrs = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError:
         return None
+    deadline = time.monotonic() + timeout
     for family, kind, proto, _, addr in addrs:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         sock = socket.socket(family, kind, proto)
-        sock.settimeout(timeout)
+        sock.settimeout(remaining)
         try:
             start = time.perf_counter()
             sock.connect(addr)
@@ -659,13 +663,45 @@ def segwit_address(hrp, version, program):
     return hrp + "1" + "".join(BECH32_CHARSET[d] for d in data)
 
 
+def bech32_hrp(address):
+    """The human readable part of a valid bech32 or bech32m string, or
+    None."""
+    a = address.lower()
+    pos = a.rfind("1")
+    if pos < 1 or len(a) > 90 or len(a) - pos < 7 or address not in (a, address.upper()):
+        return None
+    hrp, data = a[:pos], a[pos + 1:]
+    if any(c not in BECH32_CHARSET for c in data):
+        return None
+    expanded = [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp]
+    if _bech32_polymod(expanded + [BECH32_CHARSET.index(c) for c in data]) not in (1, 0x2bc830a3):
+        return None
+    return hrp
+
+
+def base58_version(address):
+    """The version byte of a valid base58check P2PKH or P2SH address, or
+    None."""
+    if len(address) > 40:
+        return None
+    try:
+        raw = b58decode(address)
+    except ValueError:
+        return None
+    if len(raw) != 25 or hashlib.sha256(hashlib.sha256(raw[:21]).digest()).digest()[:4] != raw[21:]:
+        return None
+    return raw[0]
+
+
 def address_network(auth):
-    """Which network a pool username's address belongs to, mainnet if it is
-    not an address."""
-    name = (auth or "").split(".")[0].lower()
-    if name.startswith("bcrt1"):
-        return "regtest"
-    if name.startswith("tb1") or name[:1] in ("m", "n", "2"):
+    """Which network the address in a pool username belongs to, mainnet if it
+    is not a valid address, as with account names such as miner.rig1."""
+    name = (auth or "").split(".")[0]
+    hrp = bech32_hrp(name)
+    for network, (prefix, p2pkh, p2sh) in NETWORKS.items():
+        if hrp == prefix:
+            return network
+    if base58_version(name) in (0x6f, 0xc4):
         return "test"
     return "main"
 
@@ -733,6 +769,8 @@ def coinbase_height(scriptsig):
 
 def nbits_difficulty(nbits):
     """Network difficulty from the compact target in a job, as hex."""
+    if len(nbits) != 8 or any(c not in "0123456789abcdefABCDEF" for c in nbits):
+        raise ValueError("invalid nbits %r" % nbits[:16])
     bits = int(nbits, 16)
     target = (bits & 0xffffff) * 256 ** ((bits >> 24) - 3)
     return 0xffff * 256 ** (0x1d - 3) / target if target else None
@@ -793,16 +831,21 @@ class PoolInfo(threading.Thread):
         super().__init__(name="poolinfo", daemon=True)
         self.settings = settings
         self.poller = poller
-        self.wanted = 0.0
-        self.latency_at = 0.0
+        # monotonic() counts from boot, so no time is "long ago"
+        self.wanted = None
+        self.latency_at = None
         self.timeout = 5.0
         self.wake = threading.Event()
         self.snapshot = {"latency": None, "block": None, "block_error": None}
 
+    def wanted_recently(self, now):
+        return self.wanted is not None and now - self.wanted < POOLINFO_IDLE
+
     def want(self):
         """The status page was fetched: keep refreshing for a while."""
-        idle = time.monotonic() - self.wanted > POOLINFO_IDLE
-        self.wanted = time.monotonic()
+        now = time.monotonic()
+        idle = not self.wanted_recently(now)
+        self.wanted = now
         if idle:
             self.wake.set()
 
@@ -819,6 +862,7 @@ class PoolInfo(threading.Thread):
             pool = None
         last = self.snapshot.get("latency")
         if pool and last and last.get("url") == active.get("url") and \
+                self.latency_at is not None and \
                 time.monotonic() - self.latency_at < LATENCY_INTERVAL:
             snap["latency"] = last
         elif pool:
@@ -841,7 +885,7 @@ class PoolInfo(threading.Thread):
 
     def run(self):
         while True:
-            if time.monotonic() - self.wanted < POOLINFO_IDLE:
+            if self.wanted_recently(time.monotonic()):
                 try:
                     self.refresh()
                 except Exception:
@@ -858,6 +902,9 @@ class Poller(threading.Thread):
         self.settings = settings
         self.wake = threading.Event()
         self.snapshot = {"up": False, "error": "Not polled yet", "fetched": None}
+        # Called when the pool in use changes
+        self.on_active_change = None
+        self.active_url = None
 
     def poll_once(self):
         sockdir = self.settings.sockdir
@@ -891,6 +938,11 @@ class Poller(threading.Thread):
             snap["upstreams"] = None
             snap["error"] = "No upstream pool connected yet (%s)" % e
         self.snapshot = snap
+        active = next((u["url"] for u in snap["upstreams"] or [] if u["active"]), None)
+        if active != self.active_url:
+            self.active_url = active
+            if self.on_active_change:
+                self.on_active_change()
 
     def run(self):
         while True:
@@ -1687,6 +1739,7 @@ class App:
         self.logins = RateLimit()
         self.poller = Poller(settings)
         self.poolinfo = PoolInfo(settings, self.poller)
+        self.poller.on_active_change = self.poolinfo.wake.set
         self.applier = Applier(settings)
         self.pool_tester = PoolTester()
         self.changes_path = os.path.join(settings.state_dir, "pools-changed.json")
