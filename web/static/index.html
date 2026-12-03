@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>ckproxy</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header>
+  <div class="brand">ckproxy</div>
+  <nav id="nav" hidden>
+    <button type="button" data-view="status" class="tab">Status</button>
+    <button type="button" data-view="miners" class="tab">Miners</button>
+    <button type="button" data-view="pools" class="tab">Pools</button>
+    <button type="button" data-view="logs" class="tab">Logs</button>
+  </nav>
+  <div class="access">
+    <span id="mode" class="mode"></span>
+    <button type="button" id="logout" class="link" hidden>Log out</button>
+  </div>
+</header>
+
+<div id="banners"></div>
+
+<main>
+  <section id="view-login" class="view" hidden>
+    <form id="login-form" class="card login">
+      <h1>Log in</h1>
+      <p>Enter the access token shown by the installer. Re-run the installer to see it again.</p>
+      <input id="login-token" type="password" autocomplete="current-password" spellcheck="false"
+             placeholder="Access token" required>
+      <button type="submit" class="primary">Log in</button>
+      <p id="login-error" class="error" hidden></p>
+    </form>
+  </section>
+
+  <section id="view-status" class="view" hidden>
+    <div class="cards">
+      <div class="card stat"><div class="label">Hashrate 1m</div><div id="hr1" class="value">-</div></div>
+      <div class="card stat"><div class="label">Hashrate 5m</div><div id="hr5" class="value">-</div></div>
+      <div class="card stat"><div class="label">Hashrate 1h</div><div id="hr60" class="value">-</div></div>
+      <div class="card stat"><div class="label">Hashrate 1d</div><div id="hr1440" class="value">-</div></div>
+      <div class="card stat"><div class="label">Hashrate 7d</div><div id="hr10080" class="value">-</div></div>
+      <div class="card stat"><div class="label">Shares accepted</div><div id="accepted" class="value">-</div></div>
+      <div class="card stat"><div class="label">Shares rejected</div><div id="rejected" class="value">-</div></div>
+      <div class="card stat"><div class="label">Workers / users</div><div id="workers" class="value">-</div></div>
+      <div class="card stat"><div class="label">Running for</div><div id="uptime" class="value">-</div></div>
+    </div>
+    <h2>Upstream pools</h2>
+    <p id="upstream-note" class="muted" hidden></p>
+    <div class="table-wrap">
+      <table id="upstreams">
+        <thead><tr><th>#</th><th>Pool</th><th>Protocol</th><th>State</th><th>User</th>
+          <th>Diff</th><th>Accepted</th><th>Rejected</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <p class="muted small" id="fetched"></p>
+  </section>
+
+  <section id="view-miners" class="view" hidden>
+    <h2>Workers</h2>
+    <div class="table-wrap">
+      <table id="workers-table">
+        <thead><tr><th>Worker</th><th>1m</th><th>5m</th><th>1h</th><th>1d</th>
+          <th>Best share</th><th>Last share</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <h2>Connections</h2>
+    <div class="table-wrap">
+      <table id="clients-table">
+        <thead><tr><th>ID</th><th>Worker</th><th>Address</th><th>Miner</th><th>Diff</th>
+          <th>1m</th><th>Last share</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="view-pools" class="view" hidden>
+    <h2>Upstream pools</h2>
+    <p class="muted">ckproxy uses the first pool that works and fails over down the list.
+      Stratum V2 urls end with the pool's authority key, as <code>host:port/KEY</code>; check
+      the key against the one the pool publishes.</p>
+    <div id="pool-list"></div>
+    <div class="row-actions">
+      <button type="button" id="pool-add">Add pool</button>
+    </div>
+    <h2>Miner port</h2>
+    <div class="listen">
+      <label for="listen-port">Miners connect to port</label>
+      <input id="listen-port" type="number" min="1" max="65535">
+      <span id="listen-note" class="muted small"></span>
+    </div>
+    <div class="save-bar">
+      <button type="button" id="pools-reload">Discard changes</button>
+      <button type="button" id="pools-save" class="primary">Review and save</button>
+      <span id="pools-message"></span>
+    </div>
+    <p class="muted small" id="pools-path"></p>
+  </section>
+
+  <section id="view-logs" class="view" hidden>
+    <div class="log-head">
+      <h2>ckproxy log</h2>
+      <button type="button" id="logs-refresh">Refresh</button>
+    </div>
+    <p class="muted small" id="logs-path"></p>
+    <pre id="logs-text" class="log"></pre>
+  </section>
+</main>
+
+<dialog id="confirm">
+  <form method="dialog" class="confirm">
+    <h2>Save these pools?</h2>
+    <ol id="confirm-pools"></ol>
+    <div id="confirm-warnings"></div>
+    <p id="confirm-listen" class="warning" hidden></p>
+    <p class="warning">Saving restarts ckproxy, which briefly disconnects every miner. If it
+      does not come back, the current pools are restored.</p>
+    <div class="dialog-actions">
+      <button value="cancel">Cancel</button>
+      <button value="save" class="primary danger">Save and restart</button>
+    </div>
+  </form>
+</dialog>
+
+<noscript><p class="card">This page needs JavaScript.</p></noscript>
+</body>
+</html>
