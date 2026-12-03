@@ -69,6 +69,14 @@ int main(void)
 	/* cmdmatch is case insensitive, and cmdarg follows it */
 	arg("PROXYINFO {}", "proxyinfo", "{}");
 
+	/* Called without cmdmatch first: no command, a message shorter than
+	 * the command name, ending at the guard page, or another command */
+	check(!strcmp(cmdarg(NULL, "proxyinfo"), ""), "NULL message");
+	check(!strcmp(cmdarg(at_edge("pro"), "proxyinfo"), ""), "message shorter than command");
+	check(!strcmp(cmdarg(at_edge(""), "proxyinfo"), ""), "empty message");
+	check(!strcmp(cmdarg(at_edge("getuser {\"user\":\"x\"}"), "proxyinfo"), ""),
+	      "a different command");
+
 	if (fails) {
 		fprintf(stderr, "%d cmdarg checks failed\n", fails);
 		return 1;

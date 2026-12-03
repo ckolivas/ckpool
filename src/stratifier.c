@@ -5094,7 +5094,9 @@ static void workerclients(sdata_t *sdata, const char *buf, int *sockd)
 
 	ck_rlock(&sdata->instance_lock);
 	DL_FOREACH2(user->clients, client, user_next) {
-		if (strcmp(client->workername, workername))
+		/* Set only after generate_user() puts it on the user's list,
+		 * and never on a userproxy client authorising as another user */
+		if (!client->workername || strcmp(client->workername, workername))
 			continue;
 		yyjson_mut_arr_add_int(doc, client_arr, client->id);
 	}
@@ -5359,7 +5361,9 @@ static void worker_clientinfo(sdata_t *sdata, const char *buf, int *sockd)
 
 	ck_rlock(&sdata->instance_lock);
 	DL_FOREACH2(user->clients, client, user_next) {
-		if (strcmp(client->workername, workername))
+		/* Set only after generate_user() puts it on the user's list,
+		 * and never on a userproxy client authorising as another user */
+		if (!client->workername || strcmp(client->workername, workername))
 			continue;
 		yyjson_mut_arr_append(client_arr, clientinfo(doc, client));
 	}

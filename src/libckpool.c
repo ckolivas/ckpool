@@ -1789,14 +1789,15 @@ bool cmdmatch(const char *buf, const char *cmd)
 	return !strncasecmp(buf, cmd, cmdlen);
 }
 
-/* The argument of a command buf that cmdmatch() has matched to cmd: whatever
- * follows the command name and the single separator after it, or an empty
- * string for the bare command, whose terminator is the last byte received. */
+/* The argument of command cmd in buf: whatever follows the command name and
+ * the single separator after it, or an empty string for the bare command,
+ * whose terminator is the last byte received. Also empty if buf is not that
+ * command at all, so it is safe without a cmdmatch() first. */
 const char *cmdarg(const char *buf, const char *cmd)
 {
 	size_t cmdlen = strlen(cmd);
 
-	if (!buf[cmdlen])
+	if (unlikely(!cmdmatch(buf, cmd)) || !buf[cmdlen])
 		return "";
 	return buf + cmdlen + 1;
 }
