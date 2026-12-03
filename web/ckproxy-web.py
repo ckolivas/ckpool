@@ -258,9 +258,8 @@ def downgrade_warnings(infos):
         if info["sv2"]:
             seen_sv2 = True
         elif seen_sv2:
-            warnings.append("Pool %d (%s:%d) is Stratum V1 but follows a Stratum V2 pool. Anyone "
-                            "who can block the SV2 connection can force the proxy onto it, "
-                            "where its work can be hijacked." % (i + 1, info["host"], info["port"]))
+            warnings.append("Pool %d (%s:%d) is Stratum V1, which is less secure than "
+                            "Stratum V2." % (i + 1, info["host"], info["port"]))
     return warnings
 
 
@@ -1838,8 +1837,8 @@ class App:
                 out.append(None)
         warnings = downgrade_warnings(infos) if all(e is None for e in errors) else []
         if infos and not any(i["sv2"] for i in infos):
-            warnings.append("No pool uses Stratum V2. Stratum V1 connections are unencrypted "
-                            "and unauthenticated, so their work can be hijacked on the way.")
+            warnings.append("No pool uses Stratum V2. Stratum V1 is less secure than "
+                            "Stratum V2.")
         return {"ok": all(e is None for e in errors), "errors": errors, "pools": out,
                 "warnings": warnings}
 

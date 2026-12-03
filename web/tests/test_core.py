@@ -148,7 +148,8 @@ class PoolUrlTest(unittest.TestCase):
         self.assertEqual(web.downgrade_warnings([sv1, sv2]), [])
         warnings = web.downgrade_warnings([sv2, sv1, sv2, sv1])
         self.assertEqual(len(warnings), 2)
-        self.assertIn("Pool 2", warnings[0])
+        self.assertEqual(warnings[0], "Pool 2 (a:1) is Stratum V1, which is less secure than "
+                                      "Stratum V2.")
 
 
 CONFIG = {
