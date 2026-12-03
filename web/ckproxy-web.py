@@ -19,14 +19,26 @@ import sys
 if sys.version_info < (3, 9):
     sys.exit("ckproxy-web needs Python 3.9 or later")
 
+import argparse
 import configparser
+import errno
 import hashlib
+import hmac
+import http.server
 import ipaddress
 import json
+import logging
 import os
+import queue
+import signal
 import socket
+import ssl
 import struct
+import subprocess
+import threading
 import time
+
+log = logging.getLogger("ckproxy-web")
 
 # ---------------------------------------------------------------------------
 # ckproxy control sockets
@@ -467,8 +479,746 @@ class Settings:
                 "cgnat": self.cgnat}
 
 
+# ---------------------------------------------------------------------------
+# Status poller
+#
+# One thread fetches ckproxy's status into a cache, so any number of open
+# browser tabs costs ckproxy one set of commands per interval.
+# ---------------------------------------------------------------------------
+
+def upstream_view(proxystats, proxyinfo):
+    """The upstream pools as the status page shows them, without passwords.
+
+    ckproxy fails over in config order, so the pool in use is the first one
+    alive and enabled."""
+    info = {p.get("id"): p for p in (proxyinfo or {}).get("proxies", [])
+            if isinstance(p, dict) and p.get("subid", 0) == 0}
+    upstreams = []
+    for p in (proxystats or {}).get("proxy", []):
+        if not isinstance(p, dict):
+            continue
+        url = p.get("url") or p.get("baseurl") or ""
+        try:
+            parsed = parse_pool_url(url)
+        except ValueError:
+            parsed = {"sv2": p.get("protocol") == "sv2", "key": None}
+        pi = info.get(p.get("id"), {})
+        upstreams.append({
+            "id": p.get("id"),
+            "url": url,
+            "auth": p.get("auth"),
+            "protocol": "SV2" if p.get("protocol") == "sv2" else "SV1",
+            "key": parsed.get("key"),
+            "alive": bool(p.get("alive")),
+            "disabled": bool(p.get("disabled")),
+            "connect": p.get("connect"),
+            "subscribe": p.get("subscribe"),
+            "authorise": p.get("authorise"),
+            "diff": p.get("diff"),
+            "accepted": p.get("total_accepted"),
+            "rejected": p.get("total_rejected"),
+            "lastshare": p.get("lastshare"),
+            "clients": pi.get("clients"),
+            "active": False,
+        })
+    for u in upstreams:
+        if u["alive"] and not u["disabled"]:
+            u["active"] = True
+            break
+    return upstreams
+
+
+class Poller(threading.Thread):
+    def __init__(self, settings):
+        super().__init__(name="poller", daemon=True)
+        self.settings = settings
+        self.wake = threading.Event()
+        self.snapshot = {"up": False, "error": "Not polled yet", "fetched": None}
+
+    def poll_once(self):
+        sockdir = self.settings.sockdir
+        snap = {"up": True, "error": None, "fetched": time.time()}
+        try:
+            snap["poolstats"] = ckp_json(sockdir, "stratifier", "poolstats")
+            # Always with an argument: a bare proxyinfo made older ckproxy
+            # read past the end of the message
+            proxyinfo = ckp_json(sockdir, "stratifier", "proxyinfo {}")
+            snap["workers"] = strip_passwords(ckp_json(sockdir, "stratifier", "workers")
+                                              .get("workers", []))
+            snap["clients"] = strip_passwords(ckp_json(sockdir, "stratifier", "clients")
+                                              .get("clients", []))
+        except CkproxyDown as e:
+            self.snapshot = {"up": False, "error": "ckproxy is not running (%s)" % e,
+                             "fetched": snap["fetched"]}
+            return
+        except CkproxyError as e:
+            snap["error"] = str(e)
+            self.snapshot = dict(snap, up=True)
+            return
+        # The generator answers only once an upstream is alive, so it gets a
+        # shorter timeout and its absence is not ckproxy being down
+        try:
+            proxystats = ckp_json(sockdir, "generator", "proxystats", timeout=2.0)
+            snap["upstreams"] = upstream_view(proxystats, proxyinfo)
+        except CkproxyError as e:
+            snap["upstreams"] = None
+            snap["error"] = "No upstream pool connected yet (%s)" % e
+        self.snapshot = snap
+
+    def run(self):
+        while True:
+            try:
+                self.poll_once()
+            except Exception:
+                log.exception("Status poll failed")
+            self.wake.wait(self.settings.poll_interval)
+            self.wake.clear()
+
+
+# ---------------------------------------------------------------------------
+# Sessions and the access token
+#
+# The token is exchanged once for a session cookie, HMAC(secret, expiry). The
+# secret lives in the service's state directory: it survives restarts, and
+# deleting it revokes every session. Only the token's SHA-256 is readable by
+# the service; 128 random bits cannot be guessed, so a fast hash is enough.
+# ---------------------------------------------------------------------------
+
+SESSION_TTL = 7 * 86400
+
+
+class Sessions:
+    def __init__(self, state_dir):
+        os.makedirs(state_dir, mode=0o700, exist_ok=True)
+        path = os.path.join(state_dir, "session.secret")
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            with open(path, "rb") as f:
+                self.secret = f.read()
+            if len(self.secret) < 32:
+                raise SettingsError("%s is too short; delete it to make a new one" % path)
+        else:
+            self.secret = os.urandom(32)
+            with os.fdopen(fd, "wb") as f:
+                f.write(self.secret)
+
+    def _mac(self, expiry):
+        return hmac.new(self.secret, str(expiry).encode(), hashlib.sha256).hexdigest()
+
+    def issue(self):
+        expiry = int(time.time()) + SESSION_TTL
+        return "%d.%s" % (expiry, self._mac(expiry))
+
+    def valid(self, cookie):
+        expiry, _, mac = (cookie or "").partition(".")
+        if not expiry.isdigit() or len(expiry) > 12:
+            return False
+        if not hmac.compare_digest(mac.encode(), self._mac(int(expiry)).encode()):
+            return False
+        return int(expiry) > time.time()
+
+
+def read_token_hash(path):
+    with open(path) as f:
+        text = f.read().split()
+    if not text or len(text[0]) != 64:
+        raise SettingsError("%s does not hold a SHA-256 hash" % path)
+    try:
+        bytes.fromhex(text[0])
+    except ValueError:
+        raise SettingsError("%s does not hold a SHA-256 hash" % path) from None
+    return text[0].lower()
+
+
+def token_matches(token, token_hash):
+    if not isinstance(token, str) or not token or len(token) > 256:
+        return False
+    digest = hashlib.sha256(token.strip().encode()).hexdigest()
+    return hmac.compare_digest(digest, token_hash)
+
+
+class RateLimit:
+    """Failed logins: at most per_source in window seconds from one address,
+    and total from everywhere."""
+
+    def __init__(self, per_source=5, total=30, window=60.0):
+        self.per_source, self.total, self.window = per_source, total, window
+        self.failures = {}
+        self.lock = threading.Lock()
+
+    def _prune(self, now):
+        for addr in list(self.failures):
+            times = [t for t in self.failures[addr] if now - t < self.window]
+            if times:
+                self.failures[addr] = times
+            else:
+                del self.failures[addr]
+
+    def blocked(self, addr):
+        now = time.monotonic()
+        with self.lock:
+            self._prune(now)
+            total = sum(len(t) for t in self.failures.values())
+            return total >= self.total or len(self.failures.get(addr, ())) >= self.per_source
+
+    def fail(self, addr):
+        with self.lock:
+            self.failures.setdefault(addr, []).append(time.monotonic())
+
+
+# ---------------------------------------------------------------------------
+# Request checks
+# ---------------------------------------------------------------------------
+
+def parse_host(value):
+    """Split a Host header into (name, port or None), or None if malformed."""
+    if not value or len(value) > 255 or not _printable(value):
+        return None
+    if value.startswith("["):
+        end = value.find("]")
+        if end < 0:
+            return None
+        name, rest = value[1:end], value[end + 1:]
+        try:
+            ipaddress.IPv6Address(name)
+        except ValueError:
+            return None
+    else:
+        name, colon, port = value.partition(":")
+        rest = colon + port
+        if ":" in port:
+            return None
+    if not rest:
+        return name.lower(), None
+    if rest[0] != ":" or not rest[1:].isdigit() or len(rest) > 6:
+        return None
+    return name.lower(), int(rest[1:])
+
+
+def host_allowed(value, port, tls, hostnames):
+    """Whether a Host header names this server: an IP literal, localhost or a
+    configured name, on the port it listens on. This blocks DNS rebinding."""
+    parsed = parse_host(value)
+    if parsed is None:
+        return False
+    name, given = parsed
+    if given is None:
+        given = 443 if tls else 80
+    if given != port:
+        return False
+    name = name.rstrip(".") if not value.startswith("[") else name
+    if name == "localhost" or name in hostnames:
+        return True
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return True
+
+
+# ---------------------------------------------------------------------------
+# HTTP
+# ---------------------------------------------------------------------------
+
+MAX_BODY = 64 << 10
+REQUEST_DEADLINE = 10.0
+HANDSHAKE_TIMEOUT = 5.0
+RESPONSE_DEADLINE = 30.0
+WORKERS = 16
+CSRF_HEADER = "X-Requested-By"
+LOG_TAIL = 64 << 10
+STATIC_FILES = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/pair": ("index.html", "text/html; charset=utf-8"),
+    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/style.css": ("style.css", "text/css; charset=utf-8"),
+}
+SECURITY_HEADERS = (
+    ("Cache-Control", "no-store"),
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),
+    ("Referrer-Policy", "no-referrer"),
+    ("Content-Security-Policy",
+     "default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'"),
+)
+
+
+class HTTPError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = "ckproxy-web"
+    sys_version = ""
+    # One request per connection
+    protocol_version = "HTTP/1.0"
+    timeout = REQUEST_DEADLINE
+
+    def log_message(self, fmt, *args):
+        log.debug("%s %s", self.client_address[0], fmt % args)
+
+    def log_error(self, fmt, *args):
+        log.info("%s %s", self.client_address[0], fmt % args)
+
+    @property
+    def app(self):
+        return self.server.app
+
+    # Responses
+
+    def _send(self, code, body, ctype, headers=()):
+        self.server.watch(self.connection, RESPONSE_DEADLINE)
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        for key, val in SECURITY_HEADERS + tuple(headers):
+            self.send_header(key, val)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def send_json(self, code, obj, headers=()):
+        self._send(code, json.dumps(obj).encode(), "application/json", headers)
+
+    def send_error_json(self, code, message):
+        self.send_json(code, {"error": message})
+
+    # Checks every request passes
+
+    def scheme(self):
+        return "https" if self.app.settings.tls else "http"
+
+    def check_host(self):
+        s = self.app.settings
+        host = self.headers.get("Host")
+        if not host_allowed(host, s.port, s.tls, s.hostnames):
+            raise HTTPError(421, "Unrecognised Host header. Use the proxy's IP address, or add "
+                                 "the name to hostnames in ckproxy-web.conf.")
+
+    def check_post(self):
+        """Cross-site requests: Origin must be exactly this server, and the
+        custom header, which a cross-site page cannot send without a CORS
+        preflight that is never approved, must be present."""
+        origin = self.headers.get("Origin")
+        if origin != "%s://%s" % (self.scheme(), self.headers.get("Host")):
+            raise HTTPError(403, "Cross-origin request refused")
+        if self.headers.get(CSRF_HEADER) != "ckproxy-web":
+            raise HTTPError(403, "Missing %s header" % CSRF_HEADER)
+
+    def cookie_name(self):
+        # __Host- cookies must be Secure, so only under TLS
+        return "__Host-ckproxy" if self.app.settings.tls else "ckproxy"
+
+    def session_cookie(self):
+        name = self.cookie_name()
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            key, _, val = part.strip().partition("=")
+            if key == name:
+                return val
+        return None
+
+    def authenticated(self):
+        return not self.app.settings.token or self.app.sessions.valid(self.session_cookie())
+
+    def read_body(self):
+        length = self.headers.get("Content-Length")
+        if length is None or not length.isdigit():
+            raise HTTPError(411, "Content-Length required")
+        if int(length) > MAX_BODY:
+            raise HTTPError(413, "Request too large")
+        data = self.rfile.read(int(length)) if int(length) else b""
+        if len(data) != int(length):
+            raise HTTPError(400, "Short request body")
+        if not data:
+            return {}
+        try:
+            body = json.loads(data)
+        except ValueError:
+            raise HTTPError(400, "Request body is not JSON") from None
+        if not isinstance(body, dict):
+            raise HTTPError(400, "Request body must be a JSON object")
+        return body
+
+    # Dispatch
+
+    def do_GET(self):
+        self.dispatch("GET")
+
+    def do_HEAD(self):
+        self.dispatch("GET")
+
+    def do_POST(self):
+        self.dispatch("POST")
+
+    def dispatch(self, method):
+        try:
+            self.check_host()
+            path = self.path.split("?", 1)[0]
+            body = None
+            if method == "POST":
+                self.check_post()
+                body = self.read_body()
+            # The request is read: what follows may take longer than a client
+            # is allowed to take sending it
+            self.server.unwatch(self.connection)
+            if method == "GET" and path in STATIC_FILES:
+                return self.static(path)
+            route = self.app.routes.get((method, path))
+            if route is None:
+                raise HTTPError(404 if method == "GET" else 405, "Not found")
+            public, func = route
+            if not public and not self.authenticated():
+                raise HTTPError(401, "Log in with the access token")
+            func(self, body)
+        except HTTPError as e:
+            self.send_error_json(e.code, e.message)
+        except (OSError, ssl.SSLError):
+            raise
+        except Exception:
+            log.exception("Error handling %s %s", method, self.path)
+            self.send_error_json(500, "Internal error, see the ckproxy-web log")
+
+    def static(self, path):
+        name, ctype = STATIC_FILES[path]
+        try:
+            with open(os.path.join(self.app.settings.static_dir, name), "rb") as f:
+                data = f.read()
+        except OSError:
+            raise HTTPError(404, "Not found") from None
+        self._send(200, data, ctype)
+
+
+class Server:
+    """http.server is not built for exposed servers, so this wraps it.
+
+    A fixed pool of workers takes connections, and the accept thread waits
+    while they are all busy, leaving further connections in the listen
+    backlog. The source filter runs before anything else, and TLS handshakes
+    run in the worker. Every connection has a deadline to finish sending its
+    request; a reaper shuts down any that miss it, so a slow or half-open
+    client ties up a worker only briefly."""
+
+    def __init__(self, settings, app):
+        self.settings = settings
+        self.app = app
+        self.sock = self._listen(settings.bind, settings.port)
+        self.ssl_ctx = None
+        if settings.tls:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            ctx.load_cert_chain(settings.tls_cert, settings.tls_key)
+            self.ssl_ctx = ctx
+        self.slots = threading.Semaphore(WORKERS)
+        self.queue = queue.Queue()
+        self.deadlines = {}
+        self.deadline_lock = threading.Lock()
+        self.running = True
+
+    @staticmethod
+    def _listen(bind, port):
+        try:
+            ip = ipaddress.ip_address(bind)
+        except ValueError:
+            raise SettingsError("bind must be an IP address, not %r" % bind) from None
+        family = socket.AF_INET if ip.version == 4 else socket.AF_INET6
+        try:
+            sock = socket.socket(family, socket.SOCK_STREAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if family == socket.AF_INET6:
+                # Dual stack: IPv4 clients arrive as ::ffff:a.b.c.d
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            try:
+                sock.bind((bind, port))
+            except OSError:
+                sock.close()
+                raise
+        except OSError as e:
+            if bind == "::" and e.errno in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL):
+                # IPv6 is disabled on this host
+                return Server._listen("0.0.0.0", port)
+            raise
+        sock.listen(128)
+        return sock
+
+    @property
+    def address(self):
+        return self.sock.getsockname()
+
+    # Deadlines
+
+    def watch(self, conn, seconds):
+        with self.deadline_lock:
+            self.deadlines[id(conn)] = (conn, time.monotonic() + seconds)
+
+    def rewatch(self, old, new):
+        with self.deadline_lock:
+            if id(old) in self.deadlines:
+                deadline = self.deadlines.pop(id(old))[1]
+                self.deadlines[id(new)] = (new, deadline)
+
+    def unwatch(self, conn):
+        with self.deadline_lock:
+            self.deadlines.pop(id(conn), None)
+
+    def _reaper(self):
+        while self.running:
+            time.sleep(0.25)
+            now = time.monotonic()
+            with self.deadline_lock:
+                for key, (conn, deadline) in list(self.deadlines.items()):
+                    if now < deadline:
+                        continue
+                    del self.deadlines[key]
+                    try:
+                        # The plain socket's shutdown, also for an SSLSocket:
+                        # wakes the worker's blocked read with end of file
+                        socket.socket.shutdown(conn, socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+
+    # Connections
+
+    def _accept(self):
+        s = self.settings
+        while self.running:
+            self.slots.acquire()
+            try:
+                conn, addr = self.sock.accept()
+            except OSError:
+                self.slots.release()
+                if self.running:
+                    time.sleep(0.1)
+                continue
+            if not source_allowed(addr[0], s.internet, s.cgnat):
+                self.app.refused(addr[0])
+                conn.close()
+                self.slots.release()
+                continue
+            self.queue.put((conn, addr))
+
+    def _worker(self):
+        while True:
+            conn, addr = self.queue.get()
+            try:
+                self.handle(conn, addr)
+            except Exception as e:
+                log.debug("%s: connection ended: %s", addr[0], e)
+            finally:
+                self.unwatch(conn)
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                self.slots.release()
+
+    def handle(self, conn, addr):
+        if not self.ssl_ctx:
+            self.watch(conn, REQUEST_DEADLINE)
+            Handler(conn, addr, self)
+            return
+        self.watch(conn, HANDSHAKE_TIMEOUT)
+        conn.settimeout(HANDSHAKE_TIMEOUT)
+        # wrap_socket takes over the file descriptor, leaving conn detached
+        tls = self.ssl_ctx.wrap_socket(conn, server_side=True, do_handshake_on_connect=False)
+        self.rewatch(conn, tls)
+        try:
+            tls.do_handshake()
+            self.watch(tls, REQUEST_DEADLINE)
+            Handler(tls, addr, self)
+        finally:
+            self.unwatch(tls)
+            tls.close()
+
+    def serve_forever(self):
+        for i in range(WORKERS):
+            threading.Thread(target=self._worker, name="worker%d" % i, daemon=True).start()
+        threading.Thread(target=self._reaper, name="reaper", daemon=True).start()
+        self._accept()
+
+    def start(self):
+        """Serve from a background thread, for tests."""
+        t = threading.Thread(target=self.serve_forever, name="accept", daemon=True)
+        t.start()
+        return t
+
+    def stop(self):
+        self.running = False
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.sock.close()
+
+
+# ---------------------------------------------------------------------------
+# The application: API routes and shared state
+# ---------------------------------------------------------------------------
+
+def route(method, path, public=False):
+    def mark(func):
+        func.route = (method, path, public)
+        return func
+    return mark
+
+
+def cert_days_left(path):
+    """Days until the certificate at path expires, or None if unknown."""
+    try:
+        info = ssl._ssl._test_decode_cert(path)
+        return (ssl.cert_time_to_seconds(info["notAfter"]) - time.time()) / 86400
+    except Exception:
+        pass
+    try:
+        out = subprocess.run(["openssl", "x509", "-noout", "-enddate", "-in", path],
+                             capture_output=True, text=True, timeout=10).stdout
+        return (ssl.cert_time_to_seconds(out.strip().split("=", 1)[1]) - time.time()) / 86400
+    except Exception:
+        return None
+
+
+class App:
+    def __init__(self, settings, start_poller=True):
+        self.settings = settings
+        self.sessions = Sessions(settings.state_dir)
+        self.token_hash = read_token_hash(settings.token_hash) if settings.token else None
+        self.logins = RateLimit()
+        self.poller = Poller(settings)
+        self.refused_log = {}
+        self.refused_hour = (0, 0)
+        self.routes = {}
+        for name in dir(self):
+            func = getattr(self, name)
+            spec = getattr(func, "route", None)
+            if spec:
+                method, path, public = spec
+                self.routes[(method, path)] = (public, func)
+        if start_poller:
+            self.poller.start()
+
+    def refused(self, addr):
+        """Log refused sources: each at most once an hour, and at most 20
+        an hour in all, so scanners cannot fill the log."""
+        now = time.monotonic()
+        hour, count = self.refused_hour
+        if now - hour >= 3600:
+            hour, count = now, 0
+            self.refused_log.clear()
+        if addr in self.refused_log or count >= 20:
+            return
+        self.refused_log[addr] = now
+        self.refused_hour = (hour, count + 1)
+        log.warning("Refused connection from %s: not a local network address%s", addr,
+                    ". Set internet = true in ckproxy-web.conf to allow it." if count < 19
+                    else "; no more refusals will be logged this hour.")
+
+    def cert_warning(self):
+        if not self.settings.tls:
+            return None
+        days = cert_days_left(self.settings.tls_cert)
+        if days is None or days > 30:
+            return None
+        if days <= 0:
+            return "The HTTPS certificate has expired. Re-run the installer to renew it."
+        return "The HTTPS certificate expires in %d days. Re-run the installer to renew it." % days
+
+    # Routes
+
+    @route("GET", "/api/session", public=True)
+    def api_session(self, h, body):
+        h.send_json(200, {"authenticated": h.authenticated(),
+                          "token_required": self.settings.token,
+                          "mode": self.settings.mode()})
+
+    @route("POST", "/api/login", public=True)
+    def api_login(self, h, body):
+        addr = h.client_address[0]
+        if not self.settings.token:
+            return h.send_json(200, {"authenticated": True})
+        if self.logins.blocked(addr):
+            raise HTTPError(429, "Too many failed logins, try again in a minute")
+        if not token_matches(body.get("token"), self.token_hash):
+            self.logins.fail(addr)
+            log.warning("Failed login from %s", addr)
+            raise HTTPError(403, "Wrong access token")
+        log.info("Login from %s", addr)
+        cookie = "%s=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Strict%s" % (
+            h.cookie_name(), self.sessions.issue(), SESSION_TTL,
+            "; Secure" if self.settings.tls else "")
+        h.send_json(200, {"authenticated": True}, (("Set-Cookie", cookie),))
+
+    @route("POST", "/api/logout", public=True)
+    def api_logout(self, h, body):
+        cookie = "%s=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict%s" % (
+            h.cookie_name(), "; Secure" if self.settings.tls else "")
+        h.send_json(200, {"authenticated": False}, (("Set-Cookie", cookie),))
+
+    @route("GET", "/api/status")
+    def api_status(self, h, body):
+        snap = self.poller.snapshot
+        out = {k: v for k, v in snap.items() if k not in ("workers", "clients")}
+        out["workers"] = len(snap.get("workers") or [])
+        out["clients"] = len(snap.get("clients") or [])
+        out["mode"] = self.settings.mode()
+        out["cert_warning"] = self.cert_warning()
+        out["now"] = time.time()
+        h.send_json(200, out)
+
+    @route("GET", "/api/miners")
+    def api_miners(self, h, body):
+        snap = self.poller.snapshot
+        h.send_json(200, {"up": snap.get("up"), "fetched": snap.get("fetched"),
+                          "workers": snap.get("workers") or [],
+                          "clients": snap.get("clients") or [], "now": time.time()})
+
+    @route("GET", "/api/logs")
+    def api_logs(self, h, body):
+        path = self.settings.logfile
+        try:
+            with open(path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(0, size - LOG_TAIL))
+                data = f.read(LOG_TAIL)
+        except OSError as e:
+            raise HTTPError(404, "Cannot read %s: %s" % (path, e.strerror)) from None
+        if size > LOG_TAIL:
+            # Drop the partial first line
+            data = data.partition(b"\n")[2]
+        h.send_json(200, {"path": path, "text": data.decode("utf-8", "replace")})
+
+
 def main():
-    raise SystemExit("not yet")
+    ap = argparse.ArgumentParser(description="Web interface for ckproxy")
+    ap.add_argument("-c", "--config", default="/etc/ckproxy/ckproxy-web.conf",
+                    help="settings file (default: %(default)s)")
+    ap.add_argument("-v", "--verbose", action="store_true", help="log every request")
+    args = ap.parse_args()
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(levelname)s %(message)s")
+    try:
+        settings = Settings(args.config)
+        for name in set(n for n, _ in STATIC_FILES.values()):
+            if not os.path.isfile(os.path.join(settings.static_dir, name)):
+                raise SettingsError("Missing %s in %s" % (name, settings.static_dir))
+        app = App(settings)
+        server = Server(settings, app)
+    except (SettingsError, OSError, ssl.SSLError) as e:
+        log.error("%s", e)
+        sys.exit(1)
+    signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+    host, port = server.address[:2]
+    log.info("Listening on %s port %d (%s), %s, %s", host, port,
+             "https" if settings.tls else "http",
+             "internet access allowed" if settings.internet else "local networks only",
+             "access token required" if settings.token else "no access token")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
 
 
 if __name__ == "__main__":

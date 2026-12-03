@@ -2,6 +2,7 @@
 control sockets."""
 
 import importlib.util
+import logging
 import os
 import socket
 import struct
@@ -21,6 +22,8 @@ def load_web():
 
 
 web = load_web()
+if not os.environ.get("CKPROXY_WEB_TEST_LOG"):
+    logging.getLogger("ckproxy-web").setLevel(logging.CRITICAL)
 
 
 def short_tempdir():
@@ -97,3 +100,120 @@ class FakeProcess:
             os.unlink(self.path)
         except FileNotFoundError:
             pass
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def make_cert(directory, names=("127.0.0.1",)):
+    """A self-signed certificate and key, or None without openssl."""
+    import shutil
+    import subprocess
+    if not shutil.which("openssl"):
+        return None
+    cert = os.path.join(directory, "cert.pem")
+    key = os.path.join(directory, "key.pem")
+    san = ",".join(("IP:" if n[0].isdigit() else "DNS:") + n for n in names)
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
+                    "ec_paramgen_curve:prime256v1", "-nodes", "-days", "365",
+                    "-subj", "/CN=ckproxy-web test", "-addext", "subjectAltName=" + san,
+                    "-keyout", key, "-out", cert], check=True, capture_output=True)
+    return cert, key
+
+
+class TestServer:
+    """ckproxy-web on a free loopback port with fake ckproxy sockets, and a
+    small http.client wrapper."""
+
+    def __init__(self, token=None, tls=False, internet=False, **overrides):
+        import hashlib
+        self.tmp = short_tempdir()
+        d = self.tmp.name
+        self.sockdir = os.path.join(d, "run")
+        os.mkdir(self.sockdir)
+        static = os.path.join(d, "static")
+        os.mkdir(static)
+        for name in ("index.html", "app.js", "style.css"):
+            with open(os.path.join(static, name), "w") as f:
+                f.write("<!-- %s -->" % name)
+        self.port = free_port()
+        settings = {"port": self.port, "bind": "127.0.0.1", "sockdir": self.sockdir,
+                    "static_dir": static, "state_dir": os.path.join(d, "state"),
+                    "proxy_conf": os.path.join(d, "proxy", "ckproxy.conf"),
+                    "logfile": os.path.join(d, "ckproxy.log"), "internet": internet}
+        self.token = token
+        if token is not None:
+            settings["token"] = True
+            settings["token_hash"] = os.path.join(d, "webui.token.sha256")
+            with open(settings["token_hash"], "w") as f:
+                f.write(hashlib.sha256(token.encode()).hexdigest() + "\n")
+        self.tls = tls
+        if tls:
+            cert, key = make_cert(d)
+            settings["tls_cert"], settings["tls_key"] = cert, key
+        settings.update(overrides)
+        self.settings = web.Settings(None, settings)
+        self.app = web.App(self.settings, start_poller=False)
+        self.server = web.Server(self.settings, self.app)
+        self.server.start()
+        self.procs = []
+        self.cookie = None
+        self.origin = "%s://127.0.0.1:%d" % ("https" if tls else "http", self.port)
+
+    def fake(self, name, handler):
+        p = FakeProcess(self.sockdir, name, handler)
+        self.procs.append(p)
+        return p
+
+    def connection(self, timeout=10):
+        import http.client
+        import ssl
+        if self.tls:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            return http.client.HTTPSConnection("127.0.0.1", self.port, timeout=timeout, context=ctx)
+        return http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+
+    def request(self, method, path, body=None, headers=None, csrf=True, cookie=True):
+        """Returns (status, headers, decoded JSON or text)."""
+        import json as _json
+        conn = self.connection()
+        hdrs = {}
+        if method == "POST":
+            hdrs["Origin"] = self.origin
+            if csrf:
+                hdrs["X-Requested-By"] = "ckproxy-web"
+            hdrs["Content-Type"] = "application/json"
+        if cookie and self.cookie:
+            hdrs["Cookie"] = self.cookie
+        hdrs.update(headers or {})
+        hdrs = {k: v for k, v in hdrs.items() if v is not None}
+        data = _json.dumps(body).encode() if body is not None else (b"" if method == "POST" else None)
+        conn.request(method, path, body=data, headers=hdrs)
+        resp = conn.getresponse()
+        text = resp.read()
+        conn.close()
+        try:
+            val = _json.loads(text)
+        except ValueError:
+            val = text.decode(errors="replace")
+        return resp.status, resp.headers, val
+
+    def login(self, token=None):
+        status, headers, val = self.request("POST", "/api/login",
+                                            {"token": token if token is not None else self.token})
+        if status == 200 and headers.get("Set-Cookie"):
+            self.cookie = headers["Set-Cookie"].split(";", 1)[0]
+        return status, val
+
+    def close(self):
+        self.server.stop()
+        for p in self.procs:
+            p.close()
+        self.tmp.cleanup()
