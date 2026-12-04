@@ -170,6 +170,7 @@ ckpool supports the following options:
 ```
 -B | --btcsolo
 -c CONFIG | --config CONFIG
+-D | --daemonise
 -g GROUP | --group GROUP
 -H | --handover
 -h | --help
@@ -180,8 +181,11 @@ ckpool supports the following options:
 -n NAME | --name NAME
 -P | --passthrough
 -p | --proxy
+-q | --quiet
 -R | --redirector
 -s SOCKDIR | --sockdir SOCKDIR
+-T | --testconfig
+-t | --trusted
 -u | --userproxy
 ```
 
@@ -193,6 +197,9 @@ reward will go to the user solving the block, minus any donation set.
 load the specified one. If `-c` is not specified, ckpool looks for `ckpool.conf`,
 in proxy mode it looks for `ckproxy.conf`, in passthrough mode for
 `ckpassthrough.conf` and in redirector mode for `ckredirector.conf`
+
+`-D` will make ckpool run in the background as a daemon, detached from the
+terminal with its standard input and output redirected to `/dev/null`.
 
 `-g <GROUP>` will start ckpool as the group ID specified.
 
@@ -233,6 +240,9 @@ handling clients as separate entities while presenting shares as a single user
 to the upstream pool specified. Note that the upstream pool needs to be a ckpool
 for it to scale to large hashrates. Standalone mode is optional.
 
+`-q` will stop ckpool printing its one line status of hashrate, shares, users
+and workers to the console.
+
 `-R` will start ckpool in a variant of passthrough mode. It is designed to be a
 front end to filter out users that never contribute any shares. Once an
 accepted share from the upstream pool is detected, it will issue a redirect to
@@ -242,6 +252,15 @@ redirecting to the same pool.
 
 `-s <SOCKDIR>` tells ckpool which directory to place its own communication
 sockets (`/tmp` by default)
+
+`-T` will only test the configuration. ckpool reads the configuration file,
+applies the defaults, validates it, prints the resulting settings and exits
+with status 0 if it passed, without creating any sockets, directories or logs
+or starting the pool.
+
+`-t` will start ckpool in trusted remote mode, as a sub-pool of the upstream
+master pool set with `"upstream"`. See
+[README-CKPOOL_MODES.md](README-CKPOOL_MODES.md#trusted-mode).
 
 `-u` Userproxy mode will start ckpool in proxy mode as per the `-p` option
 above, but in addition it will accept username/passwords from the stratum
@@ -345,10 +364,26 @@ miners to in redirector mode. They must be valid resolvable URLs+ports.
 `"maxdiff"` : Optional maximum diff that vardiff will clamp to where zero is no
 maximum.
 
+`"highdiff"` : Minimum diff for clients connected to a high diff port, which is
+any `"serverurl"` entry with a port number above 4000. Those clients start at
+this diff and cannot suggest or drop below it. Default 1000000
+
 `"logdir"` : Which directory to store pool and client logs. Default `"logs"`
 
 `"maxclients"` : Optional upper limit on the number of clients ckpool will
 accept before rejecting further clients.
+
+`"maxusers"` : Optional upper limit on the number of distinct usernames ckpool
+will create a user record for. Once it is reached, a client authorising with a
+new username is refused with "Pool user limit reached". The username is the
+part of the worker name before the first `.` or `_`. Zero is no limit, which is
+the default.
+
+`"maxsendqueue"` : Optional limit in bytes on the data queued for sending to a
+single client before it is considered unable to keep up and is disconnected.
+Zero uses the built-in default, which is 1MB or four times the client's socket
+send buffer if that is larger, and 64MB for trusted remote and passthrough
+connections. Default 0
 
 `"maxsubclients"` : Optional upper limit on the number of subclients any one
 passthrough, node or trusted remote may have connected through it at once.
