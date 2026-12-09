@@ -176,7 +176,6 @@ ckpool supports the following options:
 -k | --killold
 -L | --log-shares
 -l LOGLEVEL | --loglevel LOGLEVEL
--N | --node
 -n NAME | --name NAME
 -P | --passthrough
 -p | --proxy
@@ -212,7 +211,8 @@ directory divided by block height and then workbase.
 `-l <LOGLEVEL>` will change the log level to that specified. Default is 5 and
 maximum debug is level 7.
 
-`-N` will start ckpool in passthrough node mode where it behaves like a
+`-N` (deprecated, and no longer listed by `-h`) will start ckpool in
+passthrough node mode where it behaves like a
 passthrough but requires a locally running bitcoind and can submit blocks
 itself in addition to passing the shares back to the upstream pool. It also
 monitors hashrate and requires more resources than a simple passthrough. Be

@@ -134,11 +134,13 @@ Mandatory upstream pool config fields:
 
 ---
 
-**BELOW MODES ARE CURRENTLY UNMAINTAINED AND LIKELY NON-FUNCTIONAL**
+**BELOW MODES ARE DEPRECATED, UNMAINTAINED AND LIKELY NON-FUNCTIONAL**
+
+They are still accepted on the command line, but no longer listed by `-h`.
 
 ---
 
-## Node mode
+## Node mode (deprecated)
 
 When run with the `-N` or `--node` parameter, ckpool operates as a sub-pool of an
 upstream master pool or pools specified in the `"proxy"` fields. The upstream
@@ -170,7 +172,7 @@ Mandatory upstream pool config fields:
 
 - At least one `"nodeserver"` entry.
 
-## Trusted mode
+## Trusted mode (deprecated)
 
 When run with the `-t` or `--trusted` node parameter, ckpool operates as a
 sub-pool of an upstream master pool specified in the `"upstream"` field. The

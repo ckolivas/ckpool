@@ -2210,6 +2210,10 @@ int main(int argc, char **argv)
 				for (j = 0; long_options[j].val; j++) {
 					struct option *jopt = &long_options[j];
 
+					/* Deprecated node and trusted modes are still
+					 * accepted, but not offered */
+					if (jopt->val == 'N' || jopt->val == 't')
+						continue;
 					if (jopt->has_arg) {
 						char *upper = alloca(strlen(jopt->name) + 1);
 						int offset = 0;
