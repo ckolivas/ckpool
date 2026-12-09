@@ -295,11 +295,11 @@ else
 fi
 
 # Prompt for assumevalid block hash
-DEFAULT_ASSUMEVALID="0000000000000000000081c26d870f8ac4a0217b8c6dab7b63c25f03b3882c52"
+DEFAULT_ASSUMEVALID="0000000000000000000155b086738584dc797ef4993633b525b1040c367a92de"
 if [ -n "$existing_assumevalid" ]; then
     assumevalid_default="keep existing $existing_assumevalid"
 else
-    assumevalid_default="$DEFAULT_ASSUMEVALID at block 960804"
+    assumevalid_default="$DEFAULT_ASSUMEVALID at block 977057"
 fi
 read -p "To speed up blockchain sync, enter a trusted recent block hash for assumevalid (default: $assumevalid_default, or 0 to disable): " assumevalid_hash
 if [ "$assumevalid_hash" = "0" ]; then
