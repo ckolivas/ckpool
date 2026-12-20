@@ -10491,10 +10491,25 @@ out:
 	discard_json_params(jp);
 }
 
+/* A worker name that is not valid UTF-8 or a stat that is not finite makes
+ * yyjson refuse the whole document, losing every user's stats with it.
+ * Write a non-finite number as null, which reads back as unset, and escape
+ * invalid UTF-8 as U+FFFD so the file still reads back as JSON. */
+#define STATS_WRITE_FLAGS (YYJSON_WRITE_INF_AND_NAN_AS_NULL | \
+			   YYJSON_WRITE_ALLOW_INVALID_UNICODE | YYJSON_WRITE_ESCAPE_UNICODE)
+
 static void add_log_entry(log_entry_t **entries, char **fname, char **buf)
 {
-	log_entry_t *entry = ckalloc(sizeof(log_entry_t));
+	log_entry_t *entry;
 
+	/* A failed write leaves the last stats in place rather than
+	 * truncating the file and then dereferencing NULL */
+	if (unlikely(!*buf)) {
+		LOGWARNING("Failed to write %s, leaving it unchanged", *fname);
+		dealloc(*fname);
+		return;
+	}
+	entry = ckalloc(sizeof(log_entry_t));
 	entry->fname = *fname;
 	*fname = NULL;
 	entry->buf = *buf;
@@ -10754,7 +10769,7 @@ static void *statsupdate(void __maybe_unused *arg)
 					remote_users++;
 			}
 
-			s = yyjson_mut_write(doc, 0, NULL);
+			s = yyjson_mut_write(doc, STATS_WRITE_FLAGS, NULL);
 			ASPRINTF(&sp, "User %s:%s", user->username, s);
 			dealloc(s);
 			add_msg_entry(&char_list, &sp);
@@ -10811,7 +10826,8 @@ static void *statsupdate(void __maybe_unused *arg)
 			}
 
 			ASPRINTF(&fname, "%s/users/%s", ckpool.logdir, user->username);
-			s = yyjson_mut_write(doc, YYJSON_WRITE_PRETTY | YYJSON_WRITE_NEWLINE_AT_END, NULL);
+			s = yyjson_mut_write(doc, YYJSON_WRITE_PRETTY | YYJSON_WRITE_NEWLINE_AT_END |
+					     STATS_WRITE_FLAGS, NULL);
 			add_log_entry(&log_entries, &fname, &s);
 			yyjson_mut_doc_free(doc);
 			if (ckpool.remote && user->authorised)

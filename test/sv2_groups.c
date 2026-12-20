@@ -1074,7 +1074,10 @@ static void check_protocol_validation(void)
  * session stub deliberately accepts anything: invalid input must not reach it. */
 static void check_worker_identities(void)
 {
-	const char *bad[] = {"", ".", "_", ".worker", "_worker", "user/worker"};
+	/* The last two are fine over SV1 but not printable ASCII, which is all
+	 * a STR0_255 may hold: invalid UTF-8 made the user stats unwritable */
+	const char *bad[] = {"", ".", "_", ".worker", "_worker", "user/worker",
+			     "user.r\xffg", "user.r\xc3\xa9g"};
 	const char *good[] = {"user", "user.worker", "user_worker", "user.", "user_"};
 	struct sv2_setup_connection setup = {0};
 	uint8_t payload[512], target[32], *p;
@@ -1082,6 +1085,7 @@ static void check_worker_identities(void)
 	unsigned int i, extended, calls = session_open_calls;
 
 	require(workername_error(NULL) != NULL, "NULL identity rejected");
+	require(!workername_error("user.r\xc3\xa9g"), "UTF-8 worker names still allowed over SV1");
 	expected_client = 3;
 	setup.min_version = setup.max_version = 2;
 	require(sv2_encode_setup_connection(payload, sizeof(payload), &len, &setup), "identity setup");
@@ -1094,7 +1098,7 @@ static void check_worker_identities(void)
 			uint8_t *frame, *reply;
 			size_t flen, rlen;
 
-			require(workername_error(bad[i]) != NULL, "invalid worker name rejected");
+			require(sv2_identity_error(bad[i]) != NULL, "invalid worker name rejected");
 			p = payload;
 			sv2_write_u32(&p, i + 1);
 			sv2_write_str0_255(&p, bad[i]);

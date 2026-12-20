@@ -1390,6 +1390,24 @@ static bool client_live_locked(const struct sv2_client *c)
 	return live == c;
 }
 
+/* user_identity is a STR0_255, which may only hold printable ASCII (sv2-spec
+ * 03). Other bytes would also give a worker name that is not valid UTF-8,
+ * which the stats files cannot be written with. */
+static const char *sv2_identity_error(const char *identity)
+{
+	const unsigned char *p;
+	const char *err;
+
+	err = workername_error(identity);
+	if (err)
+		return err;
+	for (p = (const unsigned char *)identity; *p; p++) {
+		if (*p < 0x20 || *p > 0x7e)
+			return "Invalid character in username";
+	}
+	return NULL;
+}
+
 static uint8_t *handle_open_standard(struct sv2_client *c, const uint8_t *payload,
 				     uint32_t len, size_t *replylen)
 {
@@ -1408,7 +1426,7 @@ static uint8_t *handle_open_standard(struct sv2_client *c, const uint8_t *payloa
 		return NULL;
 	if (!sv2_decode_open_standard_channel(payload, len, &o))
 		return NULL;
-	if (workername_error(o.user_identity)) {
+	if (sv2_identity_error(o.user_identity)) {
 		memset(&err, 0, sizeof(err));
 		err.request_id = o.request_id;
 		snprintf(err.error_code, sizeof(err.error_code), "invalid-username");
@@ -1837,7 +1855,7 @@ static uint8_t *handle_open_extended(struct sv2_client *c, const uint8_t *payloa
 	}
 	if (!sv2_decode_open_extended_channel(payload, len, &o))
 		return NULL;
-	if (workername_error(o.user_identity)) {
+	if (sv2_identity_error(o.user_identity)) {
 		memset(&err, 0, sizeof(err));
 		err.request_id = o.request_id;
 		snprintf(err.error_code, sizeof(err.error_code), "invalid-username");
@@ -2658,7 +2676,7 @@ static bool defer_open(struct sv2_client *c, uint8_t msg_type, const uint8_t *pa
 		identity = ext.user_identity;
 		request_id = ext.request_id;
 	}
-	if (workername_error(identity) || stratifier_sv2_identity_resolved(identity))
+	if (sv2_identity_error(identity) || stratifier_sv2_identity_resolved(identity))
 		return false;
 
 	/* It has been decoded so anything past the largest message is junk */
