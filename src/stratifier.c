@@ -446,6 +446,13 @@ struct txntable {
  * or malicious template. */
 #define MAX_GBT_TXNS 65535
 
+/* A name that is not valid UTF-8 or a stat that is not finite makes yyjson
+ * refuse the whole document, losing every stat in it. Write a non-finite
+ * number as null, which reads back as unset, and escape invalid UTF-8 as
+ * U+FFFD so stats files and logs still read back as JSON. */
+#define STATS_WRITE_FLAGS (YYJSON_WRITE_INF_AND_NAN_AS_NULL | \
+			   YYJSON_WRITE_ALLOW_INVALID_UNICODE | YYJSON_WRITE_ESCAPE_UNICODE)
+
 #define ID_AUTH 0
 #define ID_WORKINFO 1
 #define ID_AGEWORKINFO 2
@@ -4781,11 +4788,11 @@ static void block_solve(yyjson_mut_doc *doc)
 		worker_val = worker_stats(worker);
 		ck_runlock(&sdata->instance_lock);
 
-		s = yyjson_mut_write(user_val, 0, NULL);
+		s = yyjson_mut_write(user_val, STATS_WRITE_FLAGS, NULL);
 		yyjson_mut_doc_free(user_val);
 		LOGWARNING("User %s:%s", user->username, s);
 		dealloc(s);
-		s = yyjson_mut_write(worker_val, 0, NULL);
+		s = yyjson_mut_write(worker_val, STATS_WRITE_FLAGS, NULL);
 		yyjson_mut_doc_free(worker_val);
 		LOGWARNING("Worker %s:%s", workername, s);
 		dealloc(s);
@@ -8171,11 +8178,11 @@ bool stratifier_sv2_submit_block_bin(const unsigned char *block, size_t block_le
 				user_val = user_stats(user);
 				worker_val = worker_stats(worker);
 				ck_runlock(&sdata->instance_lock);
-				s = yyjson_mut_write(user_val, 0, NULL);
+				s = yyjson_mut_write(user_val, STATS_WRITE_FLAGS, NULL);
 				yyjson_mut_doc_free(user_val);
 				LOGWARNING("User %s:%s", user->username, s);
 				dealloc(s);
-				s = yyjson_mut_write(worker_val, 0, NULL);
+				s = yyjson_mut_write(worker_val, STATS_WRITE_FLAGS, NULL);
 				yyjson_mut_doc_free(worker_val);
 				LOGWARNING("Worker %s:%s", workername, s);
 				dealloc(s);
@@ -8545,7 +8552,8 @@ out_nowb:
 	if (ckpool.logshares && fname) {
 		fp = fopen(fname, "ae");
 		if (likely(fp)) {
-			if (unlikely(!yyjson_mut_write_fp(fp, doc, YYJSON_WRITE_NEWLINE_AT_END, NULL, NULL)))
+			if (unlikely(!yyjson_mut_write_fp(fp, doc, YYJSON_WRITE_NEWLINE_AT_END |
+							  STATS_WRITE_FLAGS, NULL, NULL)))
 				LOGERR("Failed to fwrite to %s", fname);
 			fclose(fp);
 		} else
@@ -10491,13 +10499,6 @@ out:
 	discard_json_params(jp);
 }
 
-/* A worker name that is not valid UTF-8 or a stat that is not finite makes
- * yyjson refuse the whole document, losing every user's stats with it.
- * Write a non-finite number as null, which reads back as unset, and escape
- * invalid UTF-8 as U+FFFD so the file still reads back as JSON. */
-#define STATS_WRITE_FLAGS (YYJSON_WRITE_INF_AND_NAN_AS_NULL | \
-			   YYJSON_WRITE_ALLOW_INVALID_UNICODE | YYJSON_WRITE_ESCAPE_UNICODE)
-
 static void add_log_entry(log_entry_t **entries, char **fname, char **buf)
 {
 	log_entry_t *entry;
@@ -10580,6 +10581,21 @@ static void lazy_drop_client(stratum_instance_t *client)
 	 * harmless. */
 	client->dropped = true;
 	connector_drop_client(client->id);
+}
+
+/* Write one line of pool.status, freeing doc */
+static void write_pool_status(FILE *fp, yyjson_mut_doc *doc, const yyjson_write_flag flags)
+{
+	char *s = yyjson_mut_write(doc, flags | STATS_WRITE_FLAGS, NULL);
+
+	yyjson_mut_doc_free(doc);
+	if (unlikely(!s)) {
+		LOGWARNING("Failed to write pool status line");
+		return;
+	}
+	LOGNOTICE("Pool:%s", s);
+	fprintf(fp, "%s\n", s);
+	dealloc(s);
 }
 
 static void *statsupdate(void __maybe_unused *arg)
@@ -10882,11 +10898,7 @@ static void *statsupdate(void __maybe_unused *arg)
 			"Workers", stats->workers + stats->remote_workers,
 			"Idle", idle_workers,
 			"Disconnected", stats->disconnected);
-		s = yyjson_mut_write(doc, 0, NULL);
-		yyjson_mut_doc_free(doc);
-		LOGNOTICE("Pool:%s", s);
-		fprintf(fp, "%s\n", s);
-		dealloc(s);
+		write_pool_status(fp, doc, 0);
 
 		doc = yyjson_mut_pack("{ss,ss,ss,ss,ss,ss,ss}",
 			"hashrate1m", suffix1,
@@ -10896,11 +10908,7 @@ static void *statsupdate(void __maybe_unused *arg)
 			"hashrate6hr", suffix360,
 			"hashrate1d", suffix1440,
 			"hashrate7d", suffix10080);
-		s = yyjson_mut_write(doc, YYJSON_WRITE_FP_TO_FIXED(2), NULL);
-		yyjson_mut_doc_free(doc);
-		LOGNOTICE("Pool:%s", s);
-		fprintf(fp, "%s\n", s);
-		dealloc(s);
+		write_pool_status(fp, doc, YYJSON_WRITE_FP_TO_FIXED(2));
 
 		/* Round to 4 significant digits. A zero network_diff would be a
 		 * fatal divide by zero as ckpool unmasks FE_DIVBYZERO; leave
@@ -10919,11 +10927,7 @@ static void *statsupdate(void __maybe_unused *arg)
 			"SPS5m", stats->sps5,
 			"SPS15m", stats->sps15,
 			"SPS1h", stats->sps60);
-		s = yyjson_mut_write(doc, YYJSON_WRITE_FP_TO_FIXED(1), NULL);
-		yyjson_mut_doc_free(doc);
-		LOGNOTICE("Pool:%s", s);
-		fprintf(fp, "%s\n", s);
-		dealloc(s);
+		write_pool_status(fp, doc, YYJSON_WRITE_FP_TO_FIXED(1));
 
 #ifdef HAVE_SV2
 		/* Connected SV2 mining/JD client gauges (one JSON object line). */

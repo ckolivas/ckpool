@@ -8,7 +8,8 @@
  *
  * Also the per user stats files: a write yyjson refuses must leave the file
  * alone instead of crashing, and a worker name that is not valid UTF-8 or a
- * stat that is not finite must still give a file that reads back.
+ * stat that is not finite must still give a file that reads back, as must
+ * pool.status.
  */
 #include "config.h"
 #include <assert.h>
@@ -221,10 +222,30 @@ static void test_stats_files(void)
 	ckpool.logdir = NULL;
 }
 
+static void test_pool_status(void)
+{
+	char path[] = "/tmp/ckpool-statusXXXXXX";
+	yyjson_mut_doc *doc;
+	int fd = mkstemp(path);
+	FILE *fp;
+
+	assert(fd >= 0);
+	fp = fdopen(fd, "w");
+	assert(fp);
+	doc = yyjson_mut_pack("{sf,sf}", "diff", 1.5, "SPS1m", (double)NAN);
+	write_pool_status(fp, doc, YYJSON_WRITE_FP_TO_FIXED(1));
+	doc = yyjson_mut_pack("{sf}", "bestshare", (double)INFINITY);
+	write_pool_status(fp, doc, 0);
+	fclose(fp);
+	assert(!strcmp(read_all(path), "{\"diff\":1.5,\"SPS1m\":null}\n{\"bestshare\":null}\n"));
+	unlink(path);
+}
+
 int main(void)
 {
 	test_worker_walks();
 	test_stats_files();
+	test_pool_status();
 	printf("api_handlers: all checks passed\n");
 	return 0;
 }
