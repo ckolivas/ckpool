@@ -9,7 +9,7 @@
  * Also the per user stats files: a write yyjson refuses must leave the file
  * alone instead of crashing, and a worker name that is not valid UTF-8 or a
  * stat that is not finite must still give a file that reads back, as must
- * pool.status.
+ * pool.status. A username cut to fit must not split a UTF-8 sequence.
  */
 #include "config.h"
 #include <assert.h>
@@ -241,11 +241,42 @@ static void test_pool_status(void)
 	unlink(path);
 }
 
+static void test_username_truncation(void)
+{
+	char name[200], ascii[] = "abcdef", one[] = "a\xc3\xa9", three[] = "\xe2\x82\xac";
+	user_instance_t *user;
+	sdata_t sd = {0};
+	int i;
+
+	/* At a boundary, inside a 2 byte and inside a 3 byte sequence */
+	utf8_truncate(ascii, 3);
+	assert(!strcmp(ascii, "abc"));
+	utf8_truncate(one, 2);
+	assert(!strcmp(one, "a"));
+	utf8_truncate(three, 2);
+	assert(!strcmp(three, ""));
+
+	/* 1 + 2 * 70 bytes: byte 127 starts a \xc3\xa9 so the cut is clean,
+	 * while without the leading u it is the second byte of one */
+	name[0] = 'u';
+	for (i = 0; i < 70; i++)
+		memcpy(name + 1 + i * 2, "\xc3\xa9", 2);
+	name[141] = '\0';
+	cklock_init(&sd.instance_lock);
+	user = get_user(&sd, name);
+	assert(user && strlen(user->username) == 127);
+	assert(!memcmp(user->username, name, 127));
+	assert(get_user(&sd, name + 1) && strlen(get_user(&sd, name + 1)->username) == 126);
+	assert(user == get_user(&sd, name));
+	cklock_destroy(&sd.instance_lock);
+}
+
 int main(void)
 {
 	test_worker_walks();
 	test_stats_files();
 	test_pool_status();
+	test_username_truncation();
 	printf("api_handlers: all checks passed\n");
 	return 0;
 }

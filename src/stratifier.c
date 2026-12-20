@@ -6381,6 +6381,15 @@ static user_instance_t *__create_user(sdata_t *sdata, const char *username)
  * return NULL instead. Every new user is a permanent heap record plus a file
  * under logs/users/, so paths driven by unauthenticated remote input must be
  * limited or a client rotating usernames can exhaust memory and disk. */
+/* Cut s to at most len bytes, backing off to the start of any UTF-8 sequence
+ * the cut would split so a valid name stays valid. s[len] must be readable. */
+static void utf8_truncate(char *s, size_t len)
+{
+	while (len && ((unsigned char)s[len] & 0xc0) == 0x80)
+		len--;
+	s[len] = '\0';
+}
+
 static user_instance_t *__get_create_user(sdata_t *sdata, const char *username,
 					  bool *new_user, const bool limited)
 {
@@ -6391,8 +6400,8 @@ static user_instance_t *__get_create_user(sdata_t *sdata, const char *username,
 	/* Usernames are stored in a fixed 128 byte array so truncate any that
 	 * are too long to fit, keeping lookup and creation consistent */
 	if (unlikely(strlen(username) >= sizeof(truncated))) {
-		strncpy(truncated, username, sizeof(truncated) - 1);
-		truncated[sizeof(truncated) - 1] = '\0';
+		memcpy(truncated, username, sizeof(truncated));
+		utf8_truncate(truncated, sizeof(truncated) - 1);
 		username = truncated;
 	}
 
@@ -6540,7 +6549,7 @@ static user_instance_t *generate_user(stratum_instance_t *client,
 	username = strsep(&base_username, "._");
 	len = strlen(username);
 	if (unlikely(len > 127))
-		username[127] = '\0';
+		utf8_truncate(username, 127);
 
 	/* A solo username that is not an address can never authorise, so
 	 * check it before it gets a permanent user record and a slot counted
@@ -9308,7 +9317,7 @@ static user_instance_t *generate_remote_user(const char *workername)
 	}
 	len = strlen(username);
 	if (unlikely(len > 127))
-		username[127] = '\0';
+		utf8_truncate(username, 127);
 
 	user = get_create_user(sdata, username, &new_user);
 
