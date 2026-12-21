@@ -299,7 +299,8 @@ typedef struct generator_data gdata_t;
 /* Use a temporary fd when testing server_alive to avoid races on cs->fd */
 static bool server_alive(server_instance_t *si, bool pinging)
 {
-	bool ret = false;
+	/* The stratifier sets ckpool.script and segwit once, on startup */
+	bool ret = false, script, segwit;
 	connsock_t *cs;
 	gbtbase_t gbt;
 	int fd;
@@ -332,15 +333,15 @@ static bool server_alive(server_instance_t *si, bool pinging)
 		 * the donation addresses from mainnet, testnet, or regtest for
 		 * coinbase validation later on, although it will not be used
 		 * for mining. */
-		if (validate_address(cs, ckpool.donaddress, &ckpool.script, &ckpool.segwit))
+		if (validate_address(cs, ckpool.donaddress, &script, &segwit))
 			ckpool.btcaddress = ckpool.donaddress;
-		else if (validate_address(cs, ckpool.tndonaddress, &ckpool.script, &ckpool.segwit))
+		else if (validate_address(cs, ckpool.tndonaddress, &script, &segwit))
 			ckpool.btcaddress = ckpool.tndonaddress;
-		else if (validate_address(cs, ckpool.rtdonaddress, &ckpool.script, &ckpool.segwit))
+		else if (validate_address(cs, ckpool.rtdonaddress, &script, &segwit))
 			ckpool.btcaddress = ckpool.rtdonaddress;
 	}
 
-	if (!ckpool.node && !validate_address(cs, ckpool.btcaddress, &ckpool.script, &ckpool.segwit)) {
+	if (!ckpool.node && !validate_address(cs, ckpool.btcaddress, &script, &segwit)) {
 		LOGWARNING("Invalid btcaddress: %s !", ckpool.btcaddress);
 		goto out;
 	}
