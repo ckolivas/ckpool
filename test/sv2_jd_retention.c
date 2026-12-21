@@ -745,6 +745,63 @@ static void check_source_quota(void)
 	mutex_unlock(&jd_lock);
 }
 
+/* Pending declares and retained snapshots are shared out by address too, all of
+ * an IPv6 /64 being one */
+static void check_source_shares(void)
+{
+	const int clients = SV2_JD_MAX_PENDING_PER_SOURCE / SV2_JD_MAX_PENDING_PER_CLIENT;
+	struct sv2_jd_token *t, *tmp, *oldest;
+	struct sv2_jd_pending p;
+	uint64_t used, spare;
+	char address[32];
+	int i, j, latest;
+
+	for (i = 0; i < 70; i++) {
+		snprintf(address, sizeof(address), "2001:db8::%x", i + 1);
+		sv2_jd_note_client(200 + i, address, 0);
+	}
+	sv2_jd_note_client(299, "2001:db8:0:1::1", 0);
+	for (i = 0; i < clients; i++) {
+		for (j = 0; j < SV2_JD_MAX_PENDING_PER_CLIENT; j++) {
+			assert(pending_may_add_locked(200 + i));
+			queue_missing(200 + i, j, 0x50, 1);
+		}
+		assert(!pending_may_add_locked(200 + i));
+	}
+	assert(!pending_may_add_locked(200 + clients) && pending_may_add_locked(299));
+	/* Unanswered ones make way, whoever is asking */
+	for (i = 0; i < pending_n; i++)
+		pending_declares[i].created -= SV2_JD_PENDING_TTL_SECS + 1;
+	assert(pending_may_add_locked(200) && !pending_n);
+
+	/* Older snapshots of any client there make way for new ones, but
+	 * never the latest of each */
+	for (i = 0; i < 9; i++) {
+		for (j = 1; j <= SV2_JD_PUSH_TOKEN_CANDIDATES; j++)
+			declare(allocate_token(200 + i), j);
+	}
+	used = source_snapshot_bytes_locked(client_source_locked(200, false), NULL,
+					    &oldest, &spare);
+	assert(used <= SV2_JD_MAX_TOKEN_SNAPSHOT_BYTES_SOURCE && spare && oldest);
+	assert(used == jd_token_snapshot_bytes);
+	for (; i < 63; i++)
+		declare(allocate_token(200 + i), 1);
+	latest = 0;
+	HASH_ITER(hh, jd_tokens, t, tmp)
+		latest += t->latest_snapshot;
+	assert(latest == 63);
+	p = pending_for(allocate_token(263), 1);
+	assert(accept_declare(&p, 8) == 2);
+	free_jd_pending_fields(&p);
+	declare(allocate_token(299), 1);
+	/* One replacing its own latest has just the one copy too many */
+	sv2_jd_drop_client(262);
+	declare(allocate_token(200), 9);
+	for (i = 200; i < 300; i++)
+		sv2_jd_drop_client(i);
+	assert(!jd_tokens && !jd_token_snapshot_bytes);
+}
+
 /* Provided transactions are hashed, matched and cached without jd_lock, then
  * a solo session that has passed checkBlock accepts the declare */
 static void check_provide_missing(void)
@@ -920,6 +977,7 @@ int main(void)
 	check_provide_missing();
 	check_missing_rounds();
 	check_source_quota();
+	check_source_shares();
 	check_shared_validation();
 	check_token_lists();
 	{

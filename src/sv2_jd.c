@@ -77,6 +77,8 @@
 #define SV2_JD_MAX_SOURCE_TOKENS	512
 #define SV2_JD_MAX_TOKEN_SNAPSHOT_BYTES_GLOBAL	(512ULL << 20) /* 512 MiB */
 #define SV2_JD_MAX_TOKEN_SNAPSHOT_BYTES_CLIENT	(64ULL << 20)  /* 64 MiB */
+/* For the clients from any one address, see address_source() */
+#define SV2_JD_MAX_TOKEN_SNAPSHOT_BYTES_SOURCE	(128ULL << 20) /* 128 MiB */
 #define SV2_JD_DEFAULT_ENONCE_LEN	8
 #define SV2_JD_MAX_BLOCK_BYTES		(4u * 1024u * 1024u)
 #define SV2_JD_MAX_CACHE_TXS		65536
@@ -96,13 +98,14 @@
 /* Coalesce identical declare templates for this many seconds. */
 #define SV2_JD_COALESCE_TTL_SECS	120
 #define SV2_JD_COALESCE_MAX		256
-/* Drop pending ProvideMissing waits that never complete. */
-#define SV2_JD_PENDING_TTL_SECS		300
+/* Drop pending ProvideMissing waits that aren't answered in this long. */
+#define SV2_JD_PENDING_TTL_SECS		60
 /* A declare may ask for missing transactions this many times, and only again
  * when the last answer provided some of them. */
 #define SV2_JD_MAX_MISSING_ROUNDS	3
 /* Bound in-flight ProvideMissing state (memory / incomplete declares). */
 #define SV2_JD_MAX_PENDING_GLOBAL	128
+#define SV2_JD_MAX_PENDING_PER_SOURCE	32
 #define SV2_JD_MAX_PENDING_PER_CLIENT	8
 /* When tx cache is full, evict this many oldest entries before insert. */
 #define SV2_JD_CACHE_EVICT_BATCH	256
@@ -291,17 +294,26 @@ static bool client_id_live_locked(int64_t client_id)
 	return c != NULL;
 }
 
+/* Caller holds jd_lock. What per address limits should treat client_id's
+ * address as, empty if it has none. */
+static void client_address_locked(int64_t client_id, char address[INET6_ADDRSTRLEN])
+{
+	struct sv2_jd_client *c;
+
+	address[0] = '\0';
+	HASH_FIND_I64(jd_clients, &client_id, c);
+	if (c && c->address[0])
+		address_source(address, c->address);
+}
+
 /* Caller holds jd_lock. The address client_id connected from, as a source
  * of tokens, if it has any. */
 static struct jd_source *client_source_locked(int64_t client_id, bool create)
 {
-	struct sv2_jd_client *c;
-	const char *address = "";
+	char address[INET6_ADDRSTRLEN];
 	struct jd_source *src;
 
-	HASH_FIND_I64(jd_clients, &client_id, c);
-	if (c)
-		address = c->address;
+	client_address_locked(client_id, address);
 	HASH_FIND_STR(jd_sources, address, src);
 	if (!src && create) {
 		src = ckzalloc(sizeof(*src));
@@ -818,24 +830,12 @@ static bool source_room_locked(int64_t client_id, const struct sv2_jd_token *pro
 	return true;
 }
 
-static void expire_old_tokens_locked(time_t now)
+/* Caller holds jd_lock. Expire stale pending declares (client never sent
+ * missing txs) */
+static void expire_pending_locked(time_t now)
 {
-	struct sv2_jd_token *t, *tmp;
-	int i, expired = 0;
+	int i;
 
-	HASH_ITER(hh, jd_tokens, t, tmp) {
-		time_t ttl = t->declared ? SV2_JD_TOKEN_TTL_DECLARED_SECS
-					 : SV2_JD_TOKEN_TTL_UNDECLARED_SECS;
-
-		if (!t->job_refs && !t->latest_snapshot && now - t->created > ttl) {
-			expired++;
-			free_token_locked(t);
-		}
-	}
-	if (expired)
-		LOGINFO("SV2 JD expired %d mining job token(s) (remain=%d)",
-			expired, jd_token_count);
-	/* Expire stale pending declares (client never sent missing txs) */
 	for (i = 0; i < pending_n; ) {
 		if (now - pending_declares[i].created > SV2_JD_PENDING_TTL_SECS) {
 			struct sv2_jd_pending *p = &pending_declares[i];
@@ -850,6 +850,26 @@ static void expire_old_tokens_locked(time_t now)
 		} else
 			i++;
 	}
+}
+
+static void expire_old_tokens_locked(time_t now)
+{
+	struct sv2_jd_token *t, *tmp;
+	int expired = 0;
+
+	HASH_ITER(hh, jd_tokens, t, tmp) {
+		time_t ttl = t->declared ? SV2_JD_TOKEN_TTL_DECLARED_SECS
+					 : SV2_JD_TOKEN_TTL_UNDECLARED_SECS;
+
+		if (!t->job_refs && !t->latest_snapshot && now - t->created > ttl) {
+			expired++;
+			free_token_locked(t);
+		}
+	}
+	if (expired)
+		LOGINFO("SV2 JD expired %d mining job token(s) (remain=%d)",
+			expired, jd_token_count);
+	expire_pending_locked(now);
 }
 
 /* Caller holds jd_lock. Expiry looks through every token, so do it at most
@@ -887,12 +907,33 @@ static int pending_count_client_locked(int64_t client_id)
 	return n;
 }
 
+/* Caller holds jd_lock. How many are from the same address as client_id, or 0
+ * if it has none and so isn't limited by it. */
+static int pending_count_source_locked(int64_t client_id)
+{
+	char address[INET6_ADDRSTRLEN], other[INET6_ADDRSTRLEN];
+	int i, n = 0;
+
+	client_address_locked(client_id, address);
+	if (!address[0])
+		return 0;
+	for (i = 0; i < pending_n; i++) {
+		client_address_locked(pending_declares[i].client_id, other);
+		if (!strcmp(address, other))
+			n++;
+	}
+	return n;
+}
+
 /* Caller holds jd_lock. True if another pending declare may be queued. */
 static bool pending_may_add_locked(int64_t client_id)
 {
+	expire_pending_locked(time(NULL));
 	if (pending_n >= SV2_JD_MAX_PENDING_GLOBAL)
 		return false;
 	if (pending_count_client_locked(client_id) >= SV2_JD_MAX_PENDING_PER_CLIENT)
+		return false;
+	if (pending_count_source_locked(client_id) >= SV2_JD_MAX_PENDING_PER_SOURCE)
 		return false;
 	return true;
 }
@@ -1243,6 +1284,62 @@ static bool token_snapshot_may_add_locked(int64_t client_id, uint64_t bytes,
 	return true;
 }
 
+/* Caller holds jd_lock. The bytes retained for the clients from src, but for
+ * those of retire, with *oldest set to the oldest snapshot that can go to make
+ * room, being neither in use nor its client's latest, and *spare to the bytes
+ * of all such. */
+static uint64_t source_snapshot_bytes_locked(const struct jd_source *src,
+					     const struct sv2_jd_token *retire,
+					     struct sv2_jd_token **oldest, uint64_t *spare)
+{
+	struct sv2_jd_token *t, *tmp;
+	uint64_t bytes = 0;
+
+	*oldest = NULL;
+	*spare = 0;
+	HASH_ITER(hh, jd_tokens, t, tmp) {
+		if (t->source != src || t == retire)
+			continue;
+		bytes += t->snapshot_bytes;
+		if (!t->snapshot_order || t->latest_snapshot || t->job_refs)
+			continue;
+		*spare += t->snapshot_bytes;
+		if (!*oldest || t->snapshot_order < (*oldest)->snapshot_order)
+			*oldest = t;
+	}
+	return bytes;
+}
+
+/* Caller holds jd_lock. Whether client_id's address may retain another bytes
+ * once retire has gone, given that its older snapshots can go too. */
+static bool source_snapshot_may_add_locked(int64_t client_id, uint64_t bytes,
+					   const struct sv2_jd_token *retire)
+{
+	struct jd_source *src = client_source_locked(client_id, false);
+	struct sv2_jd_token *oldest;
+	uint64_t used, spare;
+
+	if (!src || !src->address[0])
+		return true;
+	used = source_snapshot_bytes_locked(src, retire, &oldest, &spare);
+	return used - spare + bytes <= SV2_JD_MAX_TOKEN_SNAPSHOT_BYTES_SOURCE;
+}
+
+/* Caller holds jd_lock. Make the room source_snapshot_may_add_locked() found. */
+static void source_snapshot_make_room_locked(int64_t client_id, uint64_t bytes,
+					     const struct sv2_jd_token *retire)
+{
+	struct jd_source *src = client_source_locked(client_id, false);
+	struct sv2_jd_token *oldest;
+	uint64_t spare;
+
+	if (!src || !src->address[0])
+		return;
+	while (source_snapshot_bytes_locked(src, retire, &oldest, &spare) + bytes >
+	       SV2_JD_MAX_TOKEN_SNAPSHOT_BYTES_SOURCE && oldest)
+		free_token_snapshot_locked(oldest);
+}
+
 /*
  * Assemble candidate block for checkBlock.
  * Coinbase = prefix || zero_enonce[enonce_len] || suffix
@@ -1584,7 +1681,8 @@ static int token_accept_declare_locked(struct sv2_jd_pending *pend,
 	retire = snapshot_to_retire_locked(pend->client_id);
 	/* Account for replacement without dropping history on a failed declare. */
 	if (!token_snapshot_may_add_locked(pend->client_id, snapshot_bytes,
-					  retire ? retire->snapshot_bytes : 0)) {
+					  retire ? retire->snapshot_bytes : 0) ||
+	    !source_snapshot_may_add_locked(pend->client_id, snapshot_bytes, retire)) {
 		LOGNOTICE("SV2 JD declare snapshot budget full client %"PRId64
 			  " add=%"PRIu64" client=%"PRIu64" global=%"PRIu64,
 			  pend->client_id, snapshot_bytes,
@@ -1593,6 +1691,7 @@ static int token_accept_declare_locked(struct sv2_jd_pending *pend,
 		return 2;
 	}
 	if (!parent->declared) {
+		source_snapshot_make_room_locked(pend->client_id, snapshot_bytes, retire);
 		token_steal_declare_locked(parent, pend, enonce_used, snapshot_bytes, cm);
 		note_snapshot_locked(parent);
 		if (retire)
@@ -1614,6 +1713,7 @@ static int token_accept_declare_locked(struct sv2_jd_pending *pend,
 		return 2;
 	}
 
+	source_snapshot_make_room_locked(pend->client_id, snapshot_bytes, retire);
 	tok = ckzalloc(sizeof(*tok));
 	token_fill_unique_locked(tok);
 	tok->client_id = parent->client_id;
@@ -3090,8 +3190,9 @@ static uint8_t *handle_declare(struct sv2_jd_client *c, const uint8_t *payload,
 			mutex_unlock(&jd_lock);
 			free_jd_pending_fields(&pend_local);
 			LOGNOTICE("SV2 JD pending declare cap client %"PRId64
-				  " (global=%d per_client max=%d)",
+				  " (global=%d per_address=%d per_client max=%d)",
 				  c->client_id, SV2_JD_MAX_PENDING_GLOBAL,
+				  SV2_JD_MAX_PENDING_PER_SOURCE,
 				  SV2_JD_MAX_PENDING_PER_CLIENT);
 			return error_declare(req_id, "busy", replylen);
 		}
@@ -3247,6 +3348,7 @@ static uint8_t *handle_provide_missing_success(struct sv2_jd_client *c,
 		pend_copy.missing_count = nstill;
 		pend_copy.missing_rounds++;
 		pend_copy.awaiting_missing = true;
+		pend_copy.created = time(NULL);
 
 		ensure_lock();
 		mutex_lock(&jd_lock);
