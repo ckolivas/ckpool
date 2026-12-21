@@ -209,7 +209,6 @@ struct proxy_instance {
 	double tdsps1440; /* "" */
 	tv_t total_last_decay;
 
-	bool no_params; /* Doesn't want any parameters on subscribe */
 	/* SV1 upstream: the version bits the pool lets us roll (BIP310), from
 	 * mining.configure or mining.set_version_mask. Zero if it refused. */
 	uint32_t version_mask;
@@ -947,26 +946,22 @@ out:
 	return ret;
 }
 
-/* cs semaphore must be held */
-static bool subscribe_stratum(connsock_t *cs, proxy_instance_t *proxi)
+/* Subscribe on a new connection, offering version rolling and our client
+ * description first or not. */
+static bool try_subscribe(connsock_t *cs, proxy_instance_t *proxi, const bool configure,
+			  const bool params)
 {
 	yyjson_mut_doc *req;
-	bool ret = false;
+	bool ret;
 
-	/* Each new connection tries mining.configure and the subscribe
-	 * parameters again, so one failed attempt doesn't leave the pool
-	 * without version rolling for good. */
-	proxi->no_params = false;
-retry:
 	clear_proxy_lines(proxi);
 	__atomic_store_n(&proxi->version_mask, 0, __ATOMIC_RELAXED);
 	__atomic_store_n(&proxi->version_warned, false, __ATOMIC_RELAXED);
 	/* Ask for version rolling (BIP310) first: miners downstream are
 	 * offered it, and a pool that has not agreed to it rejects their shares
 	 * as above target. Its reply is handled by parse_method wherever it
-	 * arrives, and a pool that ignores it is not waited for. Not retried
-	 * with a pool that refused the parameters to subscribe. */
-	if (!proxi->no_params && ckpool.version_mask) {
+	 * arrives, and a pool that ignores it is not waited for. */
+	if (configure) {
 		char mask[12];
 
 		sprintf(mask, "%08x", ckpool.version_mask);
@@ -979,18 +974,16 @@ retry:
 		ret = send_yyjson_msg(cs, req);
 		yyjson_mut_doc_free(req);
 		if (!ret) {
-			LOGNOTICE("Proxy %d:%d %s failed to send configure in subscribe_stratum",
+			LOGNOTICE("Proxy %d:%d %s failed to send configure in try_subscribe",
 				   proxi->id, proxi->subid, proxi->url);
-			goto out;
+			return false;
 		}
 	}
-	/* Attempt to connect with the client description g*/
-	if (!proxi->no_params) {
+	if (params) {
 		req = yyjson_mut_pack("{s:i,s:s,s:[s]}",
 				      "id", 0,
 				      "method", "mining.subscribe",
 				      "params", PACKAGE"/"VERSION);
-	/* Then try without any parameters */
 	} else {
 		req = yyjson_mut_pack("{s:i,s:s,s:[]}",
 				      "id", 0,
@@ -1000,34 +993,67 @@ retry:
 	ret = send_yyjson_msg(cs, req);
 	yyjson_mut_doc_free(req);
 	if (!ret) {
-		LOGNOTICE("Proxy %d:%d %s failed to send message in subscribe_stratum",
+		LOGNOTICE("Proxy %d:%d %s failed to send message in try_subscribe",
 			   proxi->id, proxi->subid, proxi->url);
-		goto out;
+		return false;
 	}
-	ret = parse_subscribe(cs, proxi);
-	if (ret)
-		goto out;
+	return parse_subscribe(cs, proxi);
+}
 
-	if (proxi->no_params) {
-		LOGNOTICE("Proxy %d:%d %s failed all subscription options in subscribe_stratum",
-			   proxi->id, proxi->subid, proxi->url);
-		goto out;
+static void warn_no_version_rolling(const proxy_instance_t *proxi)
+{
+	if (!proxi->subid) {
+		LOGWARNING("Proxy %d %s does not support version rolling: shares from miners "
+			   "that roll version bits (most ASICs) will be rejected by it",
+			   proxi->id, proxi->url);
 	}
+}
+
+/* cs semaphore must be held */
+static bool subscribe_stratum(connsock_t *cs, proxy_instance_t *proxi)
+{
+	const bool configure = ckpool.version_mask != 0;
+
+	/* Attempt to connect with the client description */
+	if (try_subscribe(cs, proxi, configure, true))
+		return true;
+
+	/* Then try without any parameters */
 	LOGINFO("Proxy %d:%d %s failed connecting with parameters in subscribe_stratum, retrying without",
 		proxi->id, proxi->subid, proxi->url);
-	proxi->no_params = true;
-	ret = connect_proxy(cs, proxi);
-	if (!ret) {
+	if (!connect_proxy(cs, proxi)) {
 		LOGNOTICE("Proxy %d:%d %s failed to reconnect in subscribe_stratum",
 			   proxi->id, proxi->subid, proxi->url);
 		goto out;
 	}
-	goto retry;
+	if (!try_subscribe(cs, proxi, false, false))
+		goto out_failed;
+	if (!configure)
+		return true;
 
+	/* The first attempt may have failed only because the pool was down or
+	 * restarting. Miners roll version bits whether or not it agreed to it,
+	 * so go without only if it refuses now that it's known to be up. */
+	LOGINFO("Proxy %d:%d %s retrying version rolling in subscribe_stratum",
+		proxi->id, proxi->subid, proxi->url);
+	if (!connect_proxy(cs, proxi)) {
+		LOGNOTICE("Proxy %d:%d %s failed to reconnect in subscribe_stratum",
+			   proxi->id, proxi->subid, proxi->url);
+		goto out;
+	}
+	if (try_subscribe(cs, proxi, true, false))
+		return true;
+	if (connect_proxy(cs, proxi) && try_subscribe(cs, proxi, false, false)) {
+		warn_no_version_rolling(proxi);
+		return true;
+	}
+
+out_failed:
+	LOGNOTICE("Proxy %d:%d %s failed all subscription options in subscribe_stratum",
+		   proxi->id, proxi->subid, proxi->url);
 out:
-	if (!ret)
-		drop_proxy_fd(proxi, cs);
-	return ret;
+	drop_proxy_fd(proxi, cs);
+	return false;
 }
 
 /* cs semaphore must be held */
@@ -2247,11 +2273,7 @@ static void parse_configure(proxy_instance_t *proxi, yyjson_val *val)
 	    __atomic_load_n(&proxi->version_mask, __ATOMIC_RELAXED))
 		return;
 	__atomic_store_n(&proxi->version_mask, 0, __ATOMIC_RELAXED);
-	if (!proxi->subid) {
-		LOGWARNING("Proxy %d %s does not support version rolling: shares from miners "
-			   "that roll version bits (most ASICs) will be rejected by it",
-			   proxi->id, proxi->url);
-	}
+	warn_no_version_rolling(proxi);
 }
 
 static bool parse_method(proxy_instance_t *proxi, const char *msg)
