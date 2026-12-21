@@ -60,6 +60,28 @@ void connector_sv2_no_channels(int64_t __maybe_unused client_id)
 {
 }
 
+/* Addresses asked about */
+static int lookups;
+
+bool stratifier_user_address(const char __maybe_unused *username, bool __maybe_unused *script,
+			     bool __maybe_unused *segwit)
+{
+	return false;
+}
+
+bool generator_checkaddr(const char __maybe_unused *addr, bool *script, bool *segwit)
+{
+	lookups++;
+	*script = false;
+	*segwit = true;
+	return true;
+}
+
+bool generator_alive(void)
+{
+	return true;
+}
+
 int stratifier_sv2_tip_height(void)
 {
 	return 0;
@@ -852,6 +874,43 @@ static void check_provide_missing(void)
 	ckpool.btcsolo = false;
 }
 
+/* Requests past the limit are answered with a token the client already has,
+ * still with its payout */
+static void check_allocate_limit(void)
+{
+	struct sv2_allocate_mining_job_token_success ok;
+	struct sv2_allocate_mining_job_token req = {0};
+	uint8_t payload[512], *reply;
+	struct sv2_jd_client *c;
+	size_t len, rlen;
+	int i, tokens = 0;
+
+	ckpool.btcsolo = true;
+	sv2_jd_note_client(77, "192.0.2.77", 0);
+	c = client_get(77, true);
+	c->setup_ok = c->full_template = true;
+	strcpy(req.user_identifier, "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4");
+	for (i = 0; i < SV2_JD_MAX_TOKENS_PER_MIN * 2; i++) {
+		req.request_id = i;
+		/* Changing name makes no difference */
+		if (i > SV2_JD_MAX_TOKENS_PER_MIN)
+			strcpy(req.user_identifier, "bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3");
+		assert(sv2_encode_allocate_mining_job_token(payload, sizeof(payload), &len, &req));
+		reply = handle_allocate(c, payload, len, &rlen);
+		assert(reply);
+		assert(sv2_decode_allocate_mining_job_token_success(reply + 6, rlen - 6, &ok));
+		assert(ok.request_id == (uint32_t)i);
+		assert(ok.coinbase_tx_outputs_len == 1 + 8 + 1 + 22);
+		tokens = client_source_locked(77, false)->tokens;
+		assert(tokens == (i < SV2_JD_MAX_TOKENS_PER_MIN ? i + 1 : SV2_JD_MAX_TOKENS_PER_MIN));
+		free(reply);
+	}
+	assert(lookups == SV2_JD_MAX_TOKENS_PER_MIN);
+	client_put(c);
+	sv2_jd_drop_client(77);
+	ckpool.btcsolo = false;
+}
+
 static void check_block_version(void)
 {
 	/* The usual versions, and with any rolled bits */
@@ -992,6 +1051,7 @@ int main(void)
 	check_shared_validation();
 	check_token_lists();
 	check_block_version();
+	check_allocate_limit();
 	{
 		struct sv2_jd_client c = {0};
 		struct sv2_setup_connection sc = {0};

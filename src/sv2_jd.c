@@ -2717,7 +2717,7 @@ static uint8_t *handle_allocate(struct sv2_jd_client *c, const uint8_t *payload,
 	bool limited = false;
 	bool reused = false;
 	bool log_user;
-	bool per_min_hit, global_full, source_full;
+	bool per_min_hit, global_full, source_full, live;
 	struct jd_source *src;
 	const char *reuse_note = NULL;
 	const char *no_payout = NULL;
@@ -2727,13 +2727,30 @@ static uint8_t *handle_allocate(struct sv2_jd_client *c, const uint8_t *payload,
 	if (!sv2_decode_allocate_mining_job_token(payload, len, &req))
 		return NULL;
 
-	outputs_len = build_allocate_outputs(outputs, sizeof(outputs), req.user_identifier,
-					     &no_payout);
 	ensure_lock();
 	mutex_lock(&jd_lock);
-	log_user = !c->user_logged;
-	c->user_logged = true;
+	now = time(NULL);
+	if (!c->alloc_window_start || now >= c->alloc_window_start + 60) {
+		c->alloc_window_start = now;
+		c->alloc_count = 0;
+	}
+	/* Counts every request, as each may ask bitcoind about an address. One
+	 * over the limit only ever gets a token the client has already. */
+	per_min_hit = (c->alloc_count >= SV2_JD_MAX_TOKENS_PER_MIN);
+	if (!per_min_hit)
+		c->alloc_count++;
+	log_user = !per_min_hit && !c->user_logged;
+	if (log_user)
+		c->user_logged = true;
+	live = client_live_locked(c);
 	mutex_unlock(&jd_lock);
+	if (!live)
+		return NULL;
+
+	if (!per_min_hit) {
+		outputs_len = build_allocate_outputs(outputs, sizeof(outputs),
+						     req.user_identifier, &no_payout);
+	}
 	if (log_user) {
 		LOGNOTICE("SV2 JD client %"PRId64" user identity %s%s%s", c->client_id,
 			  req.user_identifier[0] ? req.user_identifier : "(none)",
@@ -2760,11 +2777,6 @@ static uint8_t *handle_allocate(struct sv2_jd_client *c, const uint8_t *payload,
 	now = time(NULL);
 	expire_tokens_due_locked(now);
 
-	if (!c->alloc_window_start || now >= c->alloc_window_start + 60) {
-		c->alloc_window_start = now;
-		c->alloc_count = 0;
-	}
-	per_min_hit = (c->alloc_count >= SV2_JD_MAX_TOKENS_PER_MIN);
 	global_full = (jd_token_count >= SV2_JD_MAX_TOKENS_GLOBAL);
 	src = client_source_locked(c->client_id, false);
 	source_full = src && src->address[0] && src->tokens >= SV2_JD_MAX_SOURCE_TOKENS;
@@ -2808,7 +2820,7 @@ static uint8_t *handle_allocate(struct sv2_jd_client *c, const uint8_t *payload,
 			/* Outputs always match the token's bound user. They
 			 * come from the token as looking the user up can block
 			 * on bitcoind, which must never happen under jd_lock. */
-			if (!token_user_match(tok, req.user_identifier)) {
+			if (per_min_hit || !token_user_match(tok, req.user_identifier)) {
 				outputs_len = tok->has_payout ?
 					payout_output(outputs, sizeof(outputs),
 						      tok->payout_script,
@@ -2854,7 +2866,6 @@ static uint8_t *handle_allocate(struct sv2_jd_client *c, const uint8_t *payload,
 				   SV2_JD_MAX_SOURCE_TOKENS);
 			return NULL;
 		}
-		c->alloc_count++;
 		tok = ckzalloc(sizeof(*tok));
 		token_fill_unique_locked(tok);
 		tok->client_id = c->client_id;
