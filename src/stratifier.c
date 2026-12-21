@@ -368,6 +368,7 @@ struct share {
 	UT_hash_handle hh;
 	uchar hash[32];
 	int64_t workbase_id;
+	bool custom; /* On an SV2 custom job, which can outlive its workbase */
 };
 
 typedef struct share share_t;
@@ -952,15 +953,18 @@ static void purge_share_hashtable(sdata_t *sdata)
 		LOGINFO("Cleared %d shares from share hashtable", purged);
 }
 
-/* Remove all shares with a workbase id == wb_id being discarded */
+/* Remove all shares with a workbase id == wb_id being discarded. Those on
+ * custom jobs of the current block are left for purge_share_hashtable() to
+ * remove when it changes, as the jobs last until then. */
 static void age_share_hashtable(sdata_t *sdata, const int64_t wb_id)
 {
+	const bool current = wb_id >= sdata->blockchange_id;
 	share_t *share, *tmp;
 	int aged = 0;
 
 	mutex_lock(&sdata->share_lock);
 	HASH_ITER(hh, sdata->shares, share, tmp) {
-		if (share->workbase_id == wb_id) {
+		if (share->workbase_id == wb_id && !(share->custom && current)) {
 			HASH_DEL(sdata->shares, share);
 			dealloc(share);
 			aged++;
@@ -7935,7 +7939,7 @@ bool stratifier_sv2_merkle_root(int64_t instance_id, uint8_t merkle_root_le[32],
 	return true;
 }
 
-static bool new_share(sdata_t *sdata, const uchar *hash, const int64_t wb_id);
+static bool new_share(sdata_t *sdata, const uchar *hash, const int64_t wb_id, const bool custom);
 static void check_best_diff(sdata_t *sdata, user_instance_t *user, worker_instance_t *worker,
 			    const double sdiff, stratum_instance_t *client);
 
@@ -8020,7 +8024,7 @@ bool stratifier_sv2_submit_share(int64_t instance_id, int64_t workbase_id,
 		snprintf(errbuf, errbufsz, "stale-share");
 		/* Stale shares that met the job diff are still work done. */
 		add_submit(client, job_diff, false,
-			   sdiff >= job_diff && new_share(sdata, hash, workbase_id));
+			   sdiff >= job_diff && new_share(sdata, hash, workbase_id, false));
 		put_workbase(sdata, wb);
 		dec_instance_ref(sdata, client);
 		return false;
@@ -8037,7 +8041,7 @@ bool stratifier_sv2_submit_share(int64_t instance_id, int64_t workbase_id,
 	/* SV2 active jobs retain their advertised difficulty across retargets. */
 	diff = job_diff;
 	if (sdiff >= diff) {
-		if (new_share(sdata, hash, workbase_id)) {
+		if (new_share(sdata, hash, workbase_id, false)) {
 			result = true;
 			LOGINFO("SV2 accepted instance %"PRId64" sdiff %.1f/%.0f",
 				instance_id, sdiff, diff);
@@ -8133,7 +8137,7 @@ bool stratifier_sv2_account_share(int64_t instance_id, int64_t workbase_id,
 		 * their workbase exists to detect duplicates against. */
 		wb = workbase_id > 0 && workbase_id < sdata->blockchange_id ?
 			get_workbase(sdata, workbase_id) : NULL;
-		stale = wb && sdiff >= job_diff && new_share(sdata, hash, wb_id);
+		stale = wb && sdiff >= job_diff && new_share(sdata, hash, wb_id, true);
 		if (wb) {
 			put_workbase(sdata, wb);
 			add_submit(client, job_diff, false, stale);
@@ -8160,7 +8164,7 @@ bool stratifier_sv2_account_share(int64_t instance_id, int64_t workbase_id,
 	}
 	diff = job_diff;
 	if (sdiff >= diff) {
-		if (new_share(sdata, hash, wb_id)) {
+		if (new_share(sdata, hash, wb_id, true)) {
 			result = true;
 			LOGINFO("SV2 custom/accounted instance %"PRId64" sdiff %.1f/%.0f",
 				instance_id, sdiff, diff);
@@ -8285,13 +8289,14 @@ bool stratifier_sv2_submit_block_bin(const unsigned char *block, size_t block_le
 }
 #endif
 /* Optimised for the common case where shares are new */
-static bool new_share(sdata_t *sdata, const uchar *hash, const int64_t wb_id)
+static bool new_share(sdata_t *sdata, const uchar *hash, const int64_t wb_id, const bool custom)
 {
 	share_t *share = ckzalloc(sizeof(share_t)), *match = NULL;
 	bool ret = true;
 
 	memcpy(share->hash, hash, 32);
 	share->workbase_id = wb_id;
+	share->custom = custom;
 
 	mutex_lock(&sdata->share_lock);
 	sdata->shares_generated++;
@@ -8584,7 +8589,7 @@ out_nowb:
 
 		suffix_string(wdiff, wdiffsuffix, 16, 0);
 		if (sdiff >= diff) {
-			if (new_share(sdata, hash, id)) {
+			if (new_share(sdata, hash, id, false)) {
 				LOGINFO("Accepted client %s share diff %.1f/%.0f/%s: %s",
 					client->identity, sdiff, diff, wdiffsuffix, hexhash);
 				result = true;
@@ -8612,7 +8617,7 @@ out_nowb:
 	}
 
 	/* Stale shares that met the share diff are still work done. */
-	if (err == SE_STALE && sdiff >= diff && new_share(sdata, hash, id))
+	if (err == SE_STALE && sdiff >= diff && new_share(sdata, hash, id, false))
 		stale_credit = true;
 	/* A share counts for the diff of its job, so one accepted only for
 	 * meeting a lower diff set since then counts for nothing. */

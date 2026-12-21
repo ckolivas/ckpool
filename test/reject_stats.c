@@ -264,6 +264,32 @@ static void test_job_diffs(void)
 	ckpool.sdata = NULL;
 }
 
+#ifdef HAVE_SV2
+/* Shares on custom jobs are kept while their block is current, however soon
+ * the workbase they were set on goes */
+static void test_age_shares(void)
+{
+	sdata_t sd = {0};
+	uchar hash[3][32] = {{1}, {2}, {3}};
+
+	mutex_init(&sd.share_lock);
+	cklock_init(&sd.workbase_lock);
+	sd.blockchange_id = 20;
+	assert(new_share(&sd, hash[0], 20, false));
+	assert(new_share(&sd, hash[1], 20, true));
+	assert(new_share(&sd, hash[2], 19, true));
+	assert(!new_share(&sd, hash[0], 21, false) && !new_share(&sd, hash[1], 21, true));
+	age_share_hashtable(&sd, 19);
+	age_share_hashtable(&sd, 20);
+	assert(HASH_COUNT(sd.shares) == 1 && !new_share(&sd, hash[1], 21, true));
+	/* The next block has none of their workbases left */
+	sd.blockchange_id = 22;
+	purge_share_hashtable(&sd);
+	assert(!sd.shares);
+	cklock_destroy(&sd.workbase_lock);
+}
+#endif
+
 int main(void)
 {
 	int64_t pending = 0, total = 0;
@@ -272,6 +298,7 @@ int main(void)
 	test_client_rejects();
 #ifdef HAVE_SV2
 	test_queued_custom_tip();
+	test_age_shares();
 #endif
 	assert(add_reject_diff(100, 42) == 142);
 	assert(add_reject_diff(100, 42.5) == 142);
