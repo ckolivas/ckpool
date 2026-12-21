@@ -430,6 +430,9 @@ struct proxy_base {
 	bool deleted;
 };
 
+/* Solved blocks remembered */
+#define SOLVED_BLOCKS	16
+
 typedef struct session session_t;
 
 struct session {
@@ -572,6 +575,9 @@ struct stratifier_data {
 
 	share_t *shares;
 	mutex_t share_lock;
+	/* Hashes of the last blocks solved, under share_lock */
+	uchar solved_blocks[SOLVED_BLOCKS][32];
+	int64_t solved_count;
 
 	int64_t shares_generated;
 
@@ -7295,6 +7301,44 @@ static bool ipc_rpc_submit_block(const workbase_t *wb, const uchar *data, const 
 }
 #endif
 
+/* Caller holds share_lock */
+static bool __solved_block(const sdata_t *sdata, const uchar *hash)
+{
+	int i;
+
+	for (i = 0; i < SOLVED_BLOCKS && i < sdata->solved_count; i++) {
+		if (!memcmp(sdata->solved_blocks[i], hash, 32))
+			return true;
+	}
+	return false;
+}
+
+static bool solved_block(sdata_t *sdata, const uchar *hash)
+{
+	bool ret;
+
+	mutex_lock(&sdata->share_lock);
+	ret = __solved_block(sdata, hash);
+	mutex_unlock(&sdata->share_lock);
+
+	return ret;
+}
+
+/* Remember a block that's been accepted. Returns false if it already was, as
+ * the same block can be submitted more than once. */
+static bool add_solved_block(sdata_t *sdata, const uchar *hash)
+{
+	bool ret;
+
+	mutex_lock(&sdata->share_lock);
+	ret = !__solved_block(sdata, hash);
+	if (ret)
+		memcpy(sdata->solved_blocks[sdata->solved_count++ % SOLVED_BLOCKS], hash, 32);
+	mutex_unlock(&sdata->share_lock);
+
+	return ret;
+}
+
 /* We should already be holding a wb readcount. Needs to be entered with
  * client holding a ref count. */
 static void
@@ -7335,6 +7379,10 @@ test_blocksolve(const stratum_instance_t *client, const workbase_t *wb, const uc
 	/* Can't submit a block in proxy mode without the transactions */
 	if (!ckpool.node && wb->proxy)
 		return;
+	if (unlikely(solved_block(ckpool.sdata, hash))) {
+		LOGNOTICE("Block solve already submitted");
+		return;
+	}
 
 	ts_realtime(&ts_now);
 	sprintf(cdfield, "%lu,%lu", ts_now.tv_sec, ts_now.tv_nsec);
@@ -7399,10 +7447,10 @@ test_blocksolve(const stratum_instance_t *client, const workbase_t *wb, const uc
 	} else
 #endif
 		ret = local_block_submit(gbt_block, flip32, wb->height);
-	if (ret)
-		block_solve(doc);
-	else
+	if (!ret)
 		block_reject(doc);
+	else if (add_solved_block(ckpool.sdata, hash))
+		block_solve(doc);
 
 	yyjson_mut_doc_free(doc);
 }
@@ -8280,7 +8328,9 @@ bool stratifier_sv2_submit_block_bin(const unsigned char *block, size_t block_le
 		}
 	}
 
-	if (ret) {
+	if (ret && !add_solved_block(sdata, hash))
+		LOGNOTICE("SV2/JD block hash %s was already accepted", blockhash);
+	else if (ret) {
 		block_share_summary(sdata);
 		/* submitblock acceptance only — "confirmed" is block_solve()'s
 		 * word once the block update thread sees it on the chain. */
