@@ -1186,7 +1186,7 @@ static bool _yyjson_get_string(char **store, yyjson_val *entry, const char *res)
 		return false;
 	}
 	buf = yyjson_get_str(entry);
-	LOGDEBUG("Json found entry %s: %s", res, buf);
+	LOGDEBUG("Json found entry %s: %s", res, strcmp(res, "pass") ? buf : "(hidden)");
 	*store = strdup(buf);
 	return true;
 }
@@ -1217,7 +1217,7 @@ bool yyjson_obj_get_string(char **store, yyjson_val *val, const char *res)
 		return false;
 	}
 	*store = strdup(yyjson_get_str(entry));
-	LOGDEBUG("Json found entry %s: %s", res, *store);
+	LOGDEBUG("Json found entry %s: %s", res, strcmp(res, "pass") ? *store : "(hidden)");
 	return true;
 }
 
@@ -1321,7 +1321,7 @@ bool yyjson_mut_obj_get_string(char **store, yyjson_mut_val *val, const char *re
 		return false;
 	}
 	*store = strdup(yyjson_mut_get_str(entry));
-	LOGDEBUG("Json found entry %s: %s", res, *store);
+	LOGDEBUG("Json found entry %s: %s", res, strcmp(res, "pass") ? *store : "(hidden)");
 	return true;
 }
 

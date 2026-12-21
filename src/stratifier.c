@@ -3504,28 +3504,27 @@ static void update_subscribe(const char *cmd)
 		return;
 	}
 	buf = cmd + 10;
-	LOGDEBUG("Update subscribe: %s", buf);
 	doc = yyjson_read(buf, strlen(buf), 0);
 	if (unlikely(!doc)) {
-		LOGWARNING("Failed to json decode subscribe response in update_subscribe %s", buf);
+		LOGWARNING("Failed to json decode subscribe response in update_subscribe");
 		return;
 	}
 	val = yyjson_doc_get_root(doc);
 	if (unlikely(!yyjson_obj_get_int(&id, val, "proxy"))) {
-		LOGWARNING("Failed to json decode proxy value in update_subscribe %s", buf);
+		LOGWARNING("Failed to json decode proxy value in update_subscribe");
 		goto out_free;
 	}
 	if (unlikely(!yyjson_obj_get_int(&subid, val, "subproxy"))) {
-		LOGWARNING("Failed to json decode subproxy value in update_subscribe %s", buf);
+		LOGWARNING("Failed to json decode subproxy value in update_subscribe");
 		goto out_free;
 	}
 	if (unlikely(!yyjson_obj_get_bool(&global, val, "global"))) {
-		LOGWARNING("Failed to json decode global value in update_subscribe %s", buf);
+		LOGWARNING("Failed to json decode global value in update_subscribe");
 		goto out_free;
 	}
 	if (!global) {
 		if (unlikely(!yyjson_obj_get_int(&userid, val, "userid"))) {
-			LOGWARNING("Failed to json decode userid value in update_subscribe %s", buf);
+			LOGWARNING("Failed to json decode userid value in update_subscribe");
 			goto out_free;
 		}
 	}
@@ -5853,7 +5852,11 @@ retry:
 		goto retry;
 	}
 
-	LOGDEBUG("Stratifier received request: %s", buf);
+	/* A subscribe has the upstream's login in it */
+	if (cmdmatch(buf, "subscribe"))
+		LOGDEBUG("Stratifier received request: subscribe");
+	else
+		LOGDEBUG("Stratifier received request: %s", buf);
 	if (cmdmatch(buf, "update")) {
 		update_base(sdata, GEN_PRIORITY);
 	} else if (cmdmatch(buf, "subscribe")) {
