@@ -86,6 +86,10 @@ enum sv2_work_src {
 /* Recent jobs still accepted after tip update (parity with multi-workbase SV1). */
 #define SV2_JOB_RING			8
 
+/* The most custom work remembered per channel on one tip, hours of it at the
+ * rate templates are replaced. */
+#define SV2_CUSTOM_DIFFS		4096
+
 /* Ceiling on channel difficulty, see clamp_channel_diff(). */
 #define SV2_MAX_CHANNEL_DIFF		1e15
 
@@ -98,6 +102,7 @@ struct sv2_custom_job {
 	struct sv2_custom_job *dead_next;	/* Freed after unlocking */
 	bool token_pinned;
 	uint32_t job_id;
+	uint64_t work_id;	/* see header_work_id() */
 	uint32_t version;
 	uint8_t prev_hash[32];	/* as on wire (U256 LE / header-internal) */
 	uint32_t min_ntime;
@@ -156,6 +161,12 @@ struct sv2_job_slot {
 	struct sv2_custom_job *custom_job;
 };
 
+/* The diff custom work was first given on a channel */
+struct sv2_custom_diff {
+	uint64_t work_id;	/* see header_work_id() */
+	double diff;
+};
+
 /* Full client_id (int64) + channel_id — no 32-bit truncation (collision risk). */
 struct sv2_chan_key {
 	int64_t client_id;
@@ -191,6 +202,10 @@ struct sv2_channel {
 	int job_ring_pos;
 	enum sv2_work_src work_src;
 	struct sv2_custom_job *custom;	/* latest custom (alias; owned by a slot) */
+	/* Diffs of the custom work this channel has had on one tip */
+	struct sv2_custom_diff *custom_diffs;
+	unsigned int ncustom_diffs;
+	uint8_t custom_diffs_prev[32];
 	/* refs: 1 while hashed; +1 per outstanding user outside the lock */
 	int refs;
 	/* Pending success batch (reset after each Success) */
@@ -280,6 +295,7 @@ static void channel_finish_free(struct sv2_channel *ch)
 	flush_success_batch(ch);
 	/* Nothing else can reach it now, so its jobs can go without sv2_lock */
 	channel_release_custom(ch);
+	dealloc(ch->custom_diffs);
 	mutex_destroy(&ch->publish_lock);
 	dealloc(ch);
 }
@@ -351,6 +367,69 @@ static void free_dead_custom_jobs(struct sv2_custom_job *dead)
 	}
 }
 
+/* Coinbase txid then merkle path — natural SHA256d order = wire merkle */
+static void coinbase_merkle_root(const uint8_t *coinbase, size_t cblen,
+				 const uint8_t (*path)[32], int count,
+				 uint8_t merkle_root[32])
+{
+	uint8_t merkle_sha[64];
+	int i;
+
+	gen_hash((uchar *)coinbase, merkle_root, (int)cblen);
+	memcpy(merkle_sha, merkle_root, 32);
+	for (i = 0; i < count; i++) {
+		memcpy(merkle_sha + 32, path[i], 32);
+		gen_hash(merkle_sha, merkle_root, 64);
+		memcpy(merkle_sha, merkle_root, 32);
+	}
+}
+
+/* Identifies work by the parts of its block header that miners don't vary,
+ * with the merkle root being that of an all zero extranonce. */
+static uint64_t header_work_id(const uint8_t merkle_root[32], uint32_t version)
+{
+	uint8_t work[36], hash[32];
+	uint64_t work_id;
+
+	if (ckpool.version_mask)
+		version &= ~SV2_BIP323_VERSION_MASK;
+	version = htole32(version);
+	memcpy(work, merkle_root, 32);
+	memcpy(work + 32, &version, 4);
+	sha256(work, sizeof(work), hash);
+	memcpy(&work_id, hash, sizeof(work_id));
+	return work_id;
+}
+
+/* The diff for a channel's custom work, call with sv2_lock held. The same work
+ * keeps the diff it was first given for as long as the tip lasts. */
+static double channel_custom_diff_locked(struct sv2_channel *ch, uint64_t work_id,
+					 const uint8_t prev_hash[32])
+{
+	unsigned int i;
+
+	if (memcmp(ch->custom_diffs_prev, prev_hash, 32)) {
+		memcpy(ch->custom_diffs_prev, prev_hash, 32);
+		ch->ncustom_diffs = 0;
+	}
+	/* The most likely to be repeated is the latest */
+	for (i = ch->ncustom_diffs; i > 0; i--) {
+		if (ch->custom_diffs[i - 1].work_id == work_id)
+			return ch->custom_diffs[i - 1].diff;
+	}
+	/* Once full, any more all have the diff of the last remembered */
+	if (unlikely(ch->ncustom_diffs == SV2_CUSTOM_DIFFS))
+		return ch->custom_diffs[SV2_CUSTOM_DIFFS - 1].diff;
+	/* Doubles in size from 8 each time it fills */
+	i = ch->ncustom_diffs;
+	if (!i || (i >= 8 && !(i & (i - 1))))
+		ch->custom_diffs = ckrealloc(ch->custom_diffs, (i ? i * 2 : 8) * sizeof(*ch->custom_diffs));
+	ch->custom_diffs[i].work_id = work_id;
+	ch->custom_diffs[i].diff = ch->advertised_diff;
+	ch->ncustom_diffs++;
+	return ch->advertised_diff;
+}
+
 /* Record job_id → workbase_id (call with sv2_lock held).
  * For custom jobs, takes ownership of custom_job (may be NULL for pool jobs).
  * Any custom job it releases is added to *dead. */
@@ -374,7 +453,9 @@ static void channel_note_job_locked(struct sv2_channel *ch, uint32_t job_id,
 	}
 	slot->job_id = job_id;
 	slot->workbase_id = workbase_id;
-	slot->diff = ch->advertised_diff;
+	slot->diff = custom && custom_job ?
+		channel_custom_diff_locked(ch, custom_job->work_id, custom_job->prev_hash) :
+		ch->advertised_diff;
 	slot->used = true;
 	slot->custom = custom;
 	slot->version = version;
@@ -1150,6 +1231,29 @@ static void push_pool_job_standard(struct sv2_channel *ch, const int64_t instanc
 		 job_id, wb_id, ch->client_id, ch->channel_id, future_first);
 }
 
+/* Caller holds sv2_lock. A client selecting its own work can also be given the
+ * pool's, which then counts among the custom work it has had. */
+static void note_pool_work_locked(struct sv2_channel *ch, const struct sv2_work_snap *snap)
+{
+	const int enlen = ch->enonce1_len + ch->extranonce_size;
+	uint8_t coinbase[sizeof(snap->coinb1) + sizeof(snap->coinb2) + 64], merkle_root[32];
+	struct sv2_client *c;
+	int pos;
+
+	HASH_FIND_I64(sv2_clients, &ch->client_id, c);
+	if (!c || !(c->flags & SV2_FLAG_REQUIRES_WORK_SELECTION) || enlen > 64)
+		return;
+	memcpy(coinbase, snap->coinb1, snap->coinb1len);
+	memset(coinbase + snap->coinb1len, 0, enlen);
+	memcpy(coinbase + snap->coinb1len + enlen, snap->coinb2, snap->coinb2len);
+	coinbase_merkle_root(coinbase, snap->coinb1len + enlen + snap->coinb2len,
+			     snap->merklebin, snap->merkles, merkle_root);
+	/* The slot just used by channel_note_job_locked() */
+	pos = (ch->job_ring_pos + SV2_JOB_RING - 1) % SV2_JOB_RING;
+	ch->jobs[pos].diff = channel_custom_diff_locked(ch, header_work_id(merkle_root, snap->version),
+							snap->prevhash);
+}
+
 /* Extended: NewExtendedMiningJob carries coinbase prefix/suffix + merkle path */
 static void push_pool_job_extended(struct sv2_channel *ch, const int64_t instance_id,
 				   bool future_first, const struct sv2_work_snap *base,
@@ -1186,6 +1290,7 @@ static void push_pool_job_extended(struct sv2_channel *ch, const int64_t instanc
 		job_id = ++ch->job_seq;
 	channel_note_job_locked(ch, job_id, snap.wb_id, false, NULL,
 				snap.version, rolling, &dead);
+	note_pool_work_locked(ch, &snap);
 	mutex_unlock(&sv2_lock);
 	free_dead_custom_jobs(dead);
 
@@ -1994,6 +2099,42 @@ static uint8_t *handle_open_extended(struct sv2_client *c, const uint8_t *payloa
 	return NULL;
 }
 
+/*
+ * Build coinbase for a custom job: version || 1-in || null prevout ||
+ * scriptSig(prefix||enonce1||extranonce) || nSequence || outputs || locktime.
+ */
+static size_t build_custom_coinbase(uint8_t *out, size_t outsz,
+				    const struct sv2_custom_job *cj,
+				    const uint8_t *enonce1, uint8_t en1len,
+				    const uint8_t *enonce, uint16_t enlen)
+{
+	/* Shared with the JDC so the declared and custom shapes of one coinbase
+	 * cannot drift (sv2_cb.c); it also computes the scriptSig length wide and
+	 * enforces the 100-byte consensus scriptSig limit. */
+	return sv2_cb_assemble(out, outsz, cj->coinbase_tx_version,
+			       cj->coinbase_tx_input_nSequence, cj->coinbase_tx_locktime,
+			       cj->coinbase_prefix, cj->coinbase_prefix_len,
+			       enonce1, en1len, enonce, enlen,
+			       cj->coinbase_tx_outputs, cj->coinbase_tx_outputs_len);
+}
+
+static bool custom_merkle_root(const struct sv2_custom_job *cj,
+			       const uint8_t *enonce1, uint8_t en1len,
+			       const uint8_t *extranonce, uint16_t enlen,
+			       uint8_t merkle_root[32])
+{
+	size_t cblen, cbcap = (size_t)cj->coinbase_tx_outputs_len + 151;
+	uint8_t *coinbase = ckalloc(cbcap);
+
+	cblen = build_custom_coinbase(coinbase, cbcap, cj,
+				      enonce1, en1len, extranonce, enlen);
+	if (cblen)
+		coinbase_merkle_root(coinbase, cblen, cj->merkle_path, cj->merkle_count,
+				     merkle_root);
+	free(coinbase);
+	return cblen;
+}
+
 static uint8_t *handle_set_custom_mining_job(struct sv2_client *c, const uint8_t *payload,
 					     uint32_t len, size_t *replylen)
 {
@@ -2009,7 +2150,8 @@ static uint8_t *handle_set_custom_mining_job(struct sv2_client *c, const uint8_t
 	int64_t wb_id = 0;
 	uint32_t tip_mintime, tip_nbits;
 	int tip_height;
-	uint8_t tip_prev[32];
+	uint8_t tip_prev[32], merkle_root[32];
+	const uint8_t zeros[UINT8_MAX] = {0};
 	uint32_t err_ch = 0, err_req = 0;
 	int i;
 	char ecode[64];
@@ -2132,6 +2274,13 @@ static uint8_t *handle_set_custom_mining_job(struct sv2_client *c, const uint8_t
 		memcpy(cj->merkle_path[i], req.merkle_path[i], 32);
 	cj->token_len = req.mining_job_token_len;
 	memcpy(cj->token, req.mining_job_token, req.mining_job_token_len);
+	/* Members of a group all have the same full extranonce size */
+	if (!custom_merkle_root(cj, zeros, ch->enonce1_len, zeros, ch->extranonce_size,
+				merkle_root)) {
+		snprintf(ecode, sizeof(ecode), "invalid-custom-job");
+		goto err;
+	}
+	cj->work_id = header_work_id(merkle_root, cj->version);
 
 	for (n = 0; n < nmembers; n++)
 		mutex_lock(&members[n]->publish_lock);
@@ -2212,25 +2361,6 @@ err:
 	return reply_frame(SV2_MSG_SET_CUSTOM_MINING_JOB_ERROR, true, pbuf, plen, replylen);
 }
 
-/*
- * Build coinbase for a custom job: version || 1-in || null prevout ||
- * scriptSig(prefix||enonce1||extranonce) || nSequence || outputs || locktime.
- */
-static size_t build_custom_coinbase(uint8_t *out, size_t outsz,
-				    const struct sv2_custom_job *cj,
-				    const uint8_t *enonce1, uint8_t en1len,
-				    const uint8_t *enonce, uint16_t enlen)
-{
-	/* Shared with the JDC so the declared and custom shapes of one coinbase
-	 * cannot drift (sv2_cb.c); it also computes the scriptSig length wide and
-	 * enforces the 100-byte consensus scriptSig limit. */
-	return sv2_cb_assemble(out, outsz, cj->coinbase_tx_version,
-			       cj->coinbase_tx_input_nSequence, cj->coinbase_tx_locktime,
-			       cj->coinbase_prefix, cj->coinbase_prefix_len,
-			       enonce1, en1len, enonce, enlen,
-			       cj->coinbase_tx_outputs, cj->coinbase_tx_outputs_len);
-}
-
 /* Validate custom-job share PoW; fills hash and sdiff.
  * enonce1 is snapshotted under sv2_lock with the job (not live ch fields). */
 static bool validate_custom_share(const struct sv2_custom_job *cj,
@@ -2240,11 +2370,8 @@ static bool validate_custom_share(const struct sv2_custom_job *cj,
 				  uchar hash[32], double *sdiff_out,
 				  char *err, size_t errsz)
 {
-	uint8_t *coinbase;
-	size_t cblen, cbcap = (size_t)cj->coinbase_tx_outputs_len + 151;
-	uint8_t merkle_root[32], merkle_sha[64], header[80], hash1[32];
+	uint8_t merkle_root[32], header[80], hash1[32];
 	uint32_t le;
-	int i;
 
 	/* Same ntime window as the pool-template path (wb->ntime32 + 7000):
 	 * bound rolling above min_ntime so a runaway ntime cannot be credited. */
@@ -2253,22 +2380,9 @@ static bool validate_custom_share(const struct sv2_custom_job *cj,
 		snprintf(err, errsz, "invalid-ntime");
 		return false;
 	}
-	coinbase = ckalloc(cbcap);
-	cblen = build_custom_coinbase(coinbase, cbcap, cj,
-				      enonce1, en1len, extranonce, enlen);
-	if (!cblen) {
-		free(coinbase);
+	if (!custom_merkle_root(cj, enonce1, en1len, extranonce, enlen, merkle_root)) {
 		snprintf(err, errsz, "invalid-coinbase");
 		return false;
-	}
-	/* Coinbase txid then merkle path — natural SHA256d order = wire merkle */
-	gen_hash(coinbase, merkle_root, (int)cblen);
-	free(coinbase);
-	memcpy(merkle_sha, merkle_root, 32);
-	for (i = 0; i < cj->merkle_count; i++) {
-		memcpy(merkle_sha + 32, cj->merkle_path[i], 32);
-		gen_hash(merkle_sha, merkle_root, 64);
-		memcpy(merkle_sha, merkle_root, 32);
 	}
 
 	/*

@@ -474,6 +474,23 @@ static void check_custom_validation(void)
 	check_custom_request(&req, false);
 	req.coinbase_prefix_len = ser_number(req.coinbase_prefix, 700000);
 
+	/* The same work keeps its diff however often it's set, and other work
+	 * has the channel's */
+	{
+		double was = ch->advertised_diff;
+
+		ch->advertised_diff = was * 2;
+		check_custom_request(&req, true);
+		require(ch->jobs[(ch->job_ring_pos + SV2_JOB_RING - 1) % SV2_JOB_RING].diff == was,
+			"same custom work keeps its diff");
+		req.coinbase_tx_locktime++;
+		check_custom_request(&req, true);
+		require(ch->jobs[(ch->job_ring_pos + SV2_JOB_RING - 1) % SV2_JOB_RING].diff == was * 2,
+			"new custom work has the current diff");
+		req.coinbase_tx_locktime--;
+		ch->advertised_diff = was;
+	}
+
 	/* Filling the job ring replaces every custom job, releasing each after
 	 * unlocking */
 	{
