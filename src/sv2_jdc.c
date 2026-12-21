@@ -2491,9 +2491,13 @@ void sv2_jdc_stop(void)
 	mining_ipc_service *svc;
 	int waited = 0;
 
-	/* Waiting for any template being made with it */
+	/* Waiting for any template being made with it, unless bitcoind has
+	 * stopped answering, when exiting drops the connection instead */
 	ensure_lock();
-	mutex_lock(&jdc_svc_lock);
+	if (mutex_timedlock(&jdc_svc_lock, SV2_JDC_STOP_SECS)) {
+		LOGNOTICE("JDC mining IPC still busy, not waiting for it on shutdown");
+		return;
+	}
 	svc = jdc_svc;
 	jdc_svc = NULL;
 	mutex_unlock(&jdc_svc_lock);
