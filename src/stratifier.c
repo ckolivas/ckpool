@@ -40,10 +40,10 @@
 #include "utlist.h"
 #include "connector.h"
 #include "generator.h"
+#include "sv2_tx.h"
 #ifdef HAVE_SV2
 #include "sv2_strat.h"
 #include "sv2_jd.h"
-#include "sv2_tx.h"
 #endif
 
 /* Consistent across all pool instances */
@@ -4721,7 +4721,7 @@ static void drop_client(sdata_t *sdata, const int64_t id)
 	char_entry_t *entries = NULL;
 	stratum_instance_t *client;
 	char *msg = NULL;
-	bool was_sv2 = false;
+	bool __maybe_unused was_sv2 = false;
 
 	LOGINFO("Stratifier asked to drop client %"PRId64, id);
 

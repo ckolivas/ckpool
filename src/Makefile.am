@@ -32,7 +32,8 @@ endif
 	yasm -f x64 -f elf64 -X gnu -g dwarf2 -D LINUX -o $@ $<
 
 noinst_LIBRARIES = libckpool.a
-libckpool_a_SOURCES = libckpool.c sha2.c sha256_arm_shani.c sha256_code_release
+# sv2_tx.c has the transaction parsing the mining IPC uses too
+libckpool_a_SOURCES = libckpool.c sha2.c sha256_arm_shani.c sha256_code_release sv2_tx.c
 libckpool_a_LIBADD = $(native_objs)
 
 bin_PROGRAMS = ckpool ckpmsg notifier
@@ -53,7 +54,7 @@ endif
 if HAVE_SV2
 # Codec in libckpool.a so tests link it without recompiling src/sv2_codec.c
 # under a second "sv2_codec.o" target (test + src .Po collision forced rebuild).
-libckpool_a_SOURCES += sv2_bridge.c sv2_cb.c sv2_codec.c sv2_tx.c
+libckpool_a_SOURCES += sv2_bridge.c sv2_cb.c sv2_codec.c
 ckpool_SOURCES += sv2_noise.c sv2_conn.c sv2_strat.c sv2_jd.c sv2_jdc.c
 # Bundled libsecp256k1 must be built before linking ckpool. Bootstrap the
 # submodule on first build: fresh checkouts have no configure or Makefile.
