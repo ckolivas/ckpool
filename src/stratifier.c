@@ -236,6 +236,18 @@ typedef struct stratifier_data sdata_t;
 
 typedef struct proxy_base proxy_t;
 
+/* A client's diff applies from the first job made after it was set */
+typedef struct diff_change diff_change_t;
+
+struct diff_change {
+	int64_t job_id;
+	int64_t diff;
+};
+
+/* The most diff changes remembered per client, oldest first. Far more than
+ * vardiff can make within the lifetime of a workbase. */
+#define DIFF_CHANGES	16
+
 /* Per client stratum instance == workers */
 struct stratum_instance {
 	UT_hash_handle hh;
@@ -270,9 +282,9 @@ struct stratum_instance {
 	int session_id;
 
 	int64_t diff; /* Current diff */
-	int64_t old_diff; /* Previous diff */
 	int64_t start_diff; /* Pool-assigned initial diff, before client suggestions */
-	int64_t diff_change_job_id; /* Last job_id we changed diff */
+	diff_change_t diff_changes[DIFF_CHANGES]; /* Protected by diff_lock */
+	int diff_changed; /* Number of diff_changes */
 	double max_accepted_diff; /* Highest accepted assigned diff; pool uastats_lock */
 
 	int64_t uadiff; /* Shares not yet accounted for in hashmeter */
@@ -419,6 +431,8 @@ struct session {
 	int userid;
 	time_t added;
 	char address[INET6_ADDRSTRLEN];
+	diff_change_t diff_changes[DIFF_CHANGES];
+	int diff_changed;
 };
 
 typedef struct txntable txntable_t;
@@ -477,6 +491,8 @@ struct stratifier_data {
 	mutex_t stats_lock;
 	/* Protects changes to unaccounted pool stats */
 	mutex_t uastats_lock;
+	/* Protects all clients' diff_changes, taken after any other lock */
+	mutex_t diff_lock;
 
 	bool verbose;
 
@@ -2813,6 +2829,8 @@ static void __disconnect_session(sdata_t *sdata, const stratum_instance_t *clien
 	session->userid = client->user_id;
 	session->added = now_t;
 	strcpy(session->address, client->address);
+	memcpy(session->diff_changes, client->diff_changes, sizeof(session->diff_changes));
+	session->diff_changed = client->diff_changed;
 	HASH_ADD_INT(sdata->disconnected_sessions, session_id, session);
 	DL_APPEND(sdata->session_list, session);
 	sdata->stats.disconnected++;
@@ -3779,6 +3797,78 @@ out:
 	yyjson_doc_free(doc);
 }
 
+/* The id the next workbase will have, from which a client's new diff applies.
+ * The stratifier numbers its own workbases, leaving workbase_id the next one's,
+ * but a proxy's are numbered upstream and it is the latest one's. */
+static int64_t next_workbase_id(const sdata_t *sdata)
+{
+	return ckpool.proxy ? sdata->workbase_id + 1 : sdata->workbase_id;
+}
+
+/* Set the diff a client has for every job */
+static void init_client_diff(stratum_instance_t *client, const int64_t diff)
+{
+	sdata_t *ckp_sdata = ckpool.sdata;
+
+	mutex_lock(&ckp_sdata->diff_lock);
+	client->diff = diff;
+	client->diff_changes[0].job_id = 0;
+	client->diff_changes[0].diff = diff;
+	client->diff_changed = 1;
+	mutex_unlock(&ckp_sdata->diff_lock);
+}
+
+/* Caller holds diff_lock */
+static void __add_diff_change(stratum_instance_t *client, const int64_t job_id,
+			      const int64_t diff)
+{
+	diff_change_t *changes = client->diff_changes;
+
+	/* No job was made since the last change, so none had its diff */
+	if (client->diff_changed && changes[client->diff_changed - 1].job_id >= job_id) {
+		changes[client->diff_changed - 1].diff = diff;
+		return;
+	}
+	if (client->diff_changed == DIFF_CHANGES) {
+		memmove(changes, changes + 1, sizeof(diff_change_t) * (DIFF_CHANGES - 1));
+		client->diff_changed--;
+	}
+	changes[client->diff_changed].job_id = job_id;
+	changes[client->diff_changed++].diff = diff;
+}
+
+/* Change a client's diff from the next job on */
+static void set_client_diff(stratum_instance_t *client, const int64_t diff)
+{
+	const int64_t job_id = next_workbase_id(client->sdata);
+	sdata_t *ckp_sdata = ckpool.sdata;
+
+	mutex_lock(&ckp_sdata->diff_lock);
+	__add_diff_change(client, job_id, diff);
+	client->diff = diff;
+	mutex_unlock(&ckp_sdata->diff_lock);
+}
+
+/* The diff a client had when a job was made, INT64_MAX if that's no longer
+ * known. */
+static int64_t client_job_diff(const stratum_instance_t *client, const int64_t job_id)
+{
+	sdata_t *ckp_sdata = ckpool.sdata;
+	int64_t diff = INT64_MAX;
+	int i;
+
+	mutex_lock(&ckp_sdata->diff_lock);
+	for (i = client->diff_changed - 1; i >= 0; i--) {
+		if (client->diff_changes[i].job_id <= job_id) {
+			diff = client->diff_changes[i].diff;
+			break;
+		}
+	}
+	mutex_unlock(&ckp_sdata->diff_lock);
+
+	return diff;
+}
+
 static void stratum_send_diff(sdata_t *sdata, const stratum_instance_t *client);
 
 static void update_diff(const char *cmd)
@@ -3849,7 +3939,7 @@ static void update_diff(const char *cmd)
 		if (client->subproxyid != subid)
 			continue;
 		if (client->diff > diff) {
-			client->diff = diff;
+			set_client_diff(client, diff);
 			stratum_send_diff(sdata, client);
 		}
 	}
@@ -4215,12 +4305,13 @@ static stratum_instance_t *__stratum_add_instance(int64_t id, const char *addres
 	if (server < 0 || server >= ckpool.serverurls)
 		server = 0;
 	client->server = server;
-	client->diff = client->old_diff = ckpool.startdiff;
+	client->diff = ckpool.startdiff;
 	if (ckpool.server_highdiff && ckpool.server_highdiff[server]) {
 		client->suggest_diff = ckpool.highdiff;
 		if (client->suggest_diff > client->diff)
-			client->diff = client->old_diff = client->suggest_diff;
+			client->diff = client->suggest_diff;
 	}
+	init_client_diff(client, client->diff);
 	client->start_diff = client->diff;
 	tv_time(&client->ldc);
 	/* Points to ckp sdata in ckpool mode, but is changed later in proxy
@@ -4264,9 +4355,11 @@ static stratum_instance_t *__stratum_add_instance(int64_t id, const char *addres
 	return client;
 }
 
+/* Resumes a disconnected session, along with the diffs its jobs had */
 static uint64_t disconnected_sessionid_exists(sdata_t *sdata, const int session_id,
-					      const int64_t id)
+					      stratum_instance_t *client)
 {
+	const int64_t next_id = next_workbase_id(sdata);
 	session_t *session;
 	int64_t old_id = 0;
 	uint64_t ret = 0;
@@ -4277,12 +4370,18 @@ static uint64_t disconnected_sessionid_exists(sdata_t *sdata, const int session_
 		goto out_unlock;
 	ret = session->enonce1_64;
 	old_id = session->client_id;
+	mutex_lock(&sdata->diff_lock);
+	memcpy(client->diff_changes, session->diff_changes, sizeof(client->diff_changes));
+	client->diff_changed = session->diff_changed;
+	__add_diff_change(client, next_id, client->diff);
+	mutex_unlock(&sdata->diff_lock);
 	__del_session(sdata, session);
 out_unlock:
 	ck_wunlock(&sdata->instance_lock);
 
 	if (ret)
-		LOGINFO("Reconnecting old instance %"PRId64" to instance %"PRId64, old_id, id);
+		LOGINFO("Reconnecting old instance %"PRId64" to instance %"PRId64,
+			old_id, client->id);
 	return ret;
 }
 
@@ -6024,7 +6123,7 @@ static yyjson_mut_doc *parse_subscribe(stratum_instance_t *client, const int64_t
 			LOGDEBUG("Found old session id %d", session_id);
 		}
 		if (!ckpool.proxy && session_id && !subclient(client_id)) {
-			if ((client->enonce1_64 = disconnected_sessionid_exists(sdata, session_id, client_id))) {
+			if ((client->enonce1_64 = disconnected_sessionid_exists(sdata, session_id, client))) {
 				sprintf(client->enonce1, "%016lx", client->enonce1_64);
 				old_match = true;
 
@@ -6833,7 +6932,7 @@ static void stratum_send_diff(sdata_t *sdata, const stratum_instance_t *client)
 		applied = sane_diff_int64(sv2_strat_set_instance_diff(client->id,
 								     (double)client->diff));
 		if (applied > client->diff)
-			((stratum_instance_t *)client)->diff = applied;
+			set_client_diff((stratum_instance_t *)client, applied);
 		return;
 	}
 #endif
@@ -6887,14 +6986,6 @@ static void account_client_share(pool_stats_t *stats, stratum_instance_t *client
 /* Needs to be entered with client holding a ref count. Rejects are counted
  * towards hashrate only when stale is set, meaning a stale share that met its
  * diff and was not a duplicate. */
-/* The id the next workbase will have, from which a client's new diff applies.
- * The stratifier numbers its own workbases, leaving workbase_id the next one's,
- * but a proxy's are numbered upstream and it is the latest one's. */
-static int64_t next_workbase_id(const sdata_t *sdata)
-{
-	return ckpool.proxy ? sdata->workbase_id + 1 : sdata->workbase_id;
-}
-
 static void add_submit(stratum_instance_t *client, const double diff, const bool valid,
 		       const bool stale)
 {
@@ -6902,7 +6993,7 @@ static void add_submit(stratum_instance_t *client, const double diff, const bool
 	worker_instance_t *worker = client->worker_instance;
 	double tdiff, bdiff, dsps, drr, network_diff, bias;
 	user_instance_t *user = client->user_instance;
-	int64_t next_blockid, optimal, mindiff;
+	int64_t optimal, mindiff;
 	tv_t now_t;
 
 	mutex_lock(&ckp_sdata->uastats_lock);
@@ -6922,7 +7013,6 @@ static void add_submit(stratum_instance_t *client, const double diff, const bool
 	 * leaving none to cap the diff with, which then isn't changed */
 	network_diff = 0;
 	ck_rlock(&sdata->workbase_lock);
-	next_blockid = next_workbase_id(sdata);
 	if (likely(sdata->current_workbase)) {
 		if (ckpool.proxy)
 			network_diff = sdata->current_workbase->diff;
@@ -7031,9 +7121,7 @@ static void add_submit(stratum_instance_t *client, const double diff, const bool
 		client->identity, dsps, client->dsps5, drr, client->diff, optimal);
 
 	copy_tv(&client->ldc, &now_t);
-	client->diff_change_job_id = next_blockid;
-	client->old_diff = client->diff;
-	client->diff = optimal;
+	set_client_diff(client, optimal);
 	stratum_send_diff(sdata, client);
 }
 
@@ -7669,9 +7757,10 @@ bool stratifier_sv2_open_session(int64_t connector_id, uint32_t channel_id,
 	client->useragent = strdup("sv2");
 	/* Round up so advertised target (from double diff) is never stricter
 	 * than the integer share threshold. */
-	client->diff = client->old_diff = sane_diff_int64(diff);
+	client->diff = sane_diff_int64(diff);
 	if (client->diff < 1)
-		client->diff = client->old_diff = ckpool.startdiff;
+		client->diff = ckpool.startdiff;
+	init_client_diff(client, client->diff);
 	memcpy(client->enonce1bin, enonce1, enonce1_len);
 	__bin2hex(client->enonce1, client->enonce1bin, enonce1_len);
 	if (enonce1_len <= 8)
@@ -7754,17 +7843,7 @@ void stratifier_sv2_set_diff(int64_t instance_id, double diff)
 	client = ref_instance_by_id(sdata, instance_id);
 	if (!client)
 		return;
-	/* Same grace as SV1 retarget: shares on pre-change workbases may still
-	 * use old_diff until the next tip/workbase. Without this, UpdateChannel
-	 * / auto-vardiff jumps cause mass difficulty-too-low on in-flight work. */
-	client->old_diff = client->diff;
-	client->diff = d;
-	ck_rlock(&sdata->workbase_lock);
-	if (sdata->current_workbase)
-		client->diff_change_job_id = sdata->current_workbase->id + 1;
-	else
-		client->diff_change_job_id = sdata->workbase_id + 1;
-	ck_runlock(&sdata->workbase_lock);
+	set_client_diff(client, d);
 	dec_instance_ref(sdata, client);
 }
 
@@ -8308,6 +8387,7 @@ static bool parse_submit(stratum_instance_t *client, yyjson_mut_val *params_val,
 	bool stale_credit = false, wb_proxy = false;
 	const char *workername, *job_id, *ntime, *version_mask;
 	double diff = client->diff, wdiff = 0, sdiff = -1, network_diff = DBL_MAX;
+	double job_diff;
 	char hexhash[68] = {}, sharehash[32], cdfield[64];
 	user_instance_t *user = client->user_instance;
 	char *fname = NULL, *nonce, *nonce2;
@@ -8493,12 +8573,12 @@ out_put:
 	put_workbase(sdata, wb);
 out_nowb:
 
-	/* Accept shares of the old diff until the next update. Strictly
-	 * speaking clients should not use the new diff until the next update
+	/* Accept shares of the job's diff until the next update. Strictly
+	 * speaking clients should not use a new diff until the next update
 	 * but very few clients do this properly, so accept whichever is the
 	 * minimum. */
-	if (id < client->diff_change_job_id)
-		diff = MIN(diff, client->old_diff);
+	job_diff = client_job_diff(client, id);
+	diff = MIN(diff, job_diff);
 	if (!invalid) {
 		char wdiffsuffix[16];
 
@@ -8534,6 +8614,10 @@ out_nowb:
 	/* Stale shares that met the share diff are still work done. */
 	if (err == SE_STALE && sdiff >= diff && new_share(sdata, hash, id))
 		stale_credit = true;
+	/* A share counts for the diff of its job, so one accepted only for
+	 * meeting a lower diff set since then counts for nothing. */
+	if (result || stale_credit)
+		diff = sdiff >= job_diff ? job_diff : 0;
 	add_submit(client, diff, result, stale_credit);
 
 	doc = yyjson_mut_pack("{sIsIsssssssssfsfsssbsssissssssssssssssss}",
@@ -8854,9 +8938,7 @@ static void suggest_diff(stratum_instance_t *client, const char *method,
 	client->suggest_diff = sdiff;
 	if (client->diff == sdiff)
 		return;
-	client->diff_change_job_id = next_workbase_id(client->sdata);
-	client->old_diff = client->diff;
-	client->diff = sdiff;
+	set_client_diff(client, sdiff);
 	stratum_send_diff(ckpool.sdata, client);
 }
 
@@ -9227,7 +9309,7 @@ static void parse_diff(stratum_instance_t *client, yyjson_mut_val *val)
 	if (unlikely(diff < 1))
 		diff = 1;
 	LOGINFO("Set client %s to diff %lf", client->identity, diff);
-	client->diff = diff;
+	set_client_diff(client, diff);
 }
 
 static void parse_subscribe_result(stratum_instance_t *client, yyjson_mut_val *val)
@@ -10372,7 +10454,7 @@ static void sauth_process(json_params_t *jp)
 	if (mindiff) {
 		mindiff = MAX(ckpool.mindiff, mindiff);
 		if (mindiff != client->diff) {
-			client->diff = mindiff;
+			set_client_diff(client, mindiff);
 			stratum_send_diff(sdata, client);
 		}
 	}
@@ -11477,6 +11559,7 @@ void *stratifier(void *arg)
 
 	mutex_init(&sdata->stats_lock);
 	mutex_init(&sdata->uastats_lock);
+	mutex_init(&sdata->diff_lock);
 	if (!ckpool.passthrough || ckpool.node)
 		create_pthread(&pth_statsupdate, statsupdate, NULL);
 

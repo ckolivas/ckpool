@@ -227,6 +227,43 @@ static void test_diff_change_job(void)
 	ckpool.proxy = false;
 }
 
+/* Each job keeps the diff the client had when it was made */
+static void test_job_diffs(void)
+{
+	stratum_instance_t client = {0};
+	sdata_t sd = {0};
+	int i;
+
+	ckpool.sdata = client.sdata = &sd;
+	mutex_init(&sd.diff_lock);
+	sd.workbase_id = 20;
+	init_client_diff(&client, 42);
+	assert(client.diff == 42 && client_job_diff(&client, 19) == 42);
+
+	/* Only the last change before the next job counts */
+	set_client_diff(&client, 1000);
+	set_client_diff(&client, 100);
+	assert(client.diff == 100 && client.diff_changed == 2);
+	assert(client_job_diff(&client, 19) == 42);
+	assert(client_job_diff(&client, 20) == 100);
+	sd.workbase_id = 25;
+	set_client_diff(&client, 500);
+	assert(client_job_diff(&client, 19) == 42);
+	assert(client_job_diff(&client, 24) == 100);
+	assert(client_job_diff(&client, 25) == 500);
+
+	/* The oldest are forgotten */
+	for (i = 1; i <= DIFF_CHANGES; i++) {
+		sd.workbase_id = 25 + i;
+		set_client_diff(&client, 500 + i);
+	}
+	assert(client.diff_changed == DIFF_CHANGES);
+	assert(client_job_diff(&client, 25) == INT64_MAX);
+	assert(client_job_diff(&client, 26) == 501);
+	assert(client_job_diff(&client, 25 + DIFF_CHANGES) == 500 + DIFF_CHANGES);
+	ckpool.sdata = NULL;
+}
+
 int main(void)
 {
 	int64_t pending = 0, total = 0;
@@ -273,6 +310,7 @@ int main(void)
 	test_buried_user_workers();
 	test_queued_authorise();
 	test_diff_change_job();
+	test_job_diffs();
 	puts("reject_stats: all OK");
 	return 0;
 }
