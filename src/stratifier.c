@@ -499,7 +499,8 @@ struct stratifier_data {
 	pool_stats_t stats;
 	/* Protects changes to pool stats */
 	mutex_t stats_lock;
-	/* Protects changes to unaccounted pool stats */
+	/* Protects changes to unaccounted pool stats, and to the shares and
+	 * rolling averages of clients, workers and users */
 	mutex_t uastats_lock;
 	/* Protects all clients' diff_changes, taken after any other lock */
 	mutex_t diff_lock;
@@ -7030,18 +7031,28 @@ static void add_submit(stratum_instance_t *client, const double diff, const bool
 	int64_t optimal, mindiff;
 	tv_t now_t;
 
+	tv_time(&now_t);
+
+	/* Shares of one user are handled on several threads */
 	mutex_lock(&ckp_sdata->uastats_lock);
 	account_client_share(&ckp_sdata->stats, client, diff, valid);
-	mutex_unlock(&ckp_sdata->uastats_lock);
-
 	/* Count only accepted and stale rejects in diff calculation. */
 	if (valid) {
 		worker->shares += diff;
 		user->shares += diff;
-	} else if (!stale)
-		return;
+	}
+	if (valid || stale) {
+		decay_client(client, diff, &now_t);
+		copy_tv(&client->last_share, &now_t);
+		decay_worker(worker, diff, &now_t);
+		copy_tv(&worker->last_share, &now_t);
+		decay_user(user, diff, &now_t);
+		copy_tv(&user->last_share, &now_t);
+	}
+	mutex_unlock(&ckp_sdata->uastats_lock);
 
-	tv_time(&now_t);
+	if (!valid && !stale)
+		return;
 
 	/* A proxy's current workbase can go while its shares are handled,
 	 * leaving none to cap the diff with, which then isn't changed */
@@ -7060,15 +7071,7 @@ static void add_submit(stratum_instance_t *client, const double diff, const bool
 		copy_tv(&client->ldc, &now_t);
 	}
 
-	decay_client(client, diff, &now_t);
-	copy_tv(&client->last_share, &now_t);
-
-	decay_worker(worker, diff, &now_t);
-	copy_tv(&worker->last_share, &now_t);
 	worker->idle = false;
-
-	decay_user(user, diff, &now_t);
-	copy_tv(&user->last_share, &now_t);
 	client->idle = false;
 
 	/* Once we've updated user/client statistics in node mode, we can't
@@ -9505,21 +9508,19 @@ static void parse_remote_share(sdata_t *sdata, yyjson_mut_val *val, const char *
 	worker = get_worker(sdata, user, workername);
 	check_best_diff(sdata, user, worker, sdiff, NULL);
 
+	tv_time(&now_t);
+
 	mutex_lock(&sdata->uastats_lock);
 	sdata->stats.unaccounted_shares++;
 	sdata->stats.unaccounted_diff_shares += diff;
-	mutex_unlock(&sdata->uastats_lock);
-
 	worker->shares += diff;
 	user->shares += diff;
-	tv_time(&now_t);
-
 	decay_worker(worker, diff, &now_t);
 	copy_tv(&worker->last_share, &now_t);
-	worker->idle = false;
-
 	decay_user(user, diff, &now_t);
 	copy_tv(&user->last_share, &now_t);
+	mutex_unlock(&sdata->uastats_lock);
+	worker->idle = false;
 
 	LOGINFO("Added %.0lf remote shares to worker %s", diff, workername);
 }
@@ -10815,7 +10816,9 @@ static void *statsupdate(void __maybe_unused *arg)
 				if (client->authorised && !client->dropped) {
 					per_tdiff = tvdiff(&now, &client->last_share);
 					if (per_tdiff > 60) {
+						mutex_lock(&sdata->uastats_lock);
 						decay_client(client, 0, &now);
+						mutex_unlock(&sdata->uastats_lock);
 						idle_workers++;
 #ifdef HAVE_SV2
 						/* Close just this channel, as others on
@@ -10842,7 +10845,9 @@ static void *statsupdate(void __maybe_unused *arg)
 				/* Decay times per connected instance */
 				if (per_tdiff > 60) {
 					/* No shares for over a minute, decay to 0 */
+					mutex_lock(&sdata->uastats_lock);
 					decay_client(client, 0, &now);
+					mutex_unlock(&sdata->uastats_lock);
 					idle_workers++;
 					if (ckpool.dropidle && per_tdiff > ckpool.dropidle) {
 						/* Drop clients idle for longer than
@@ -10907,8 +10912,11 @@ static void *statsupdate(void __maybe_unused *arg)
 				LOGDEBUG("Skipping inactive user %s", user->username);
 				continue;
 			}
-			if (per_tdiff > 60)
+			if (per_tdiff > 60) {
+				mutex_lock(&sdata->uastats_lock);
 				decay_user(user, 0, &now);
+				mutex_unlock(&sdata->uastats_lock);
+			}
 
 			ghs = user->dsps1440 * nonces;
 			suffix_string(ghs, suffix1440, 16, 0);
@@ -10965,7 +10973,9 @@ static void *statsupdate(void __maybe_unused *arg)
 
 				per_tdiff = tvdiff(&now, &worker->last_share);
 				if (per_tdiff > 60) {
+					mutex_lock(&sdata->uastats_lock);
 					decay_worker(worker, 0, &now);
+					mutex_unlock(&sdata->uastats_lock);
 					worker->idle = true;
 					/* Drop storage of workers idle for 1 week */
 					if (per_tdiff > 600000) {
