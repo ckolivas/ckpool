@@ -126,6 +126,8 @@ struct pass_msg {
 
 /* Most a passthrough may have waiting for its upstream to read */
 #define PASSSEND_MAX_BYTES	(16 << 20)
+/* As above for the shares of one proxied connection, thousands of them */
+#define PROXYSEND_MAX_BYTES	(1 << 20)
 
 typedef struct pass_msg pass_msg_t;
 typedef struct cs_msg cs_msg_t;
@@ -229,6 +231,8 @@ struct proxy_instance {
 
 	 /* Are we in the middle of a blocked write of this message? */
 	cs_msg_t *sending;
+	/* Bytes proxy_send has queued for it, only used by that thread */
+	int64_t send_bytes;
 
 	pthread_t pth_precv;
 
@@ -2663,6 +2667,7 @@ struct cs_msg {
 	cs_msg_t *prev;
 	proxy_instance_t *proxy;
 	char *buf;
+	int size;
 	int len;
 	int ofs;
 };
@@ -2713,6 +2718,7 @@ static void send_json_msgq(gdata_t *gdata, cs_msg_t **csmsgq)
 			/* Clear sending before any recycle; after disable_subproxy
 			 * a non-parent subproxy pointer is invalid. */
 			proxy->sending = NULL;
+			proxy->send_bytes -= csmsg->size;
 			if (drop)
 				disable_subproxy(gdata, proxy->parent, proxy);
 			DL_DELETE(*csmsgq, csmsg);
@@ -2720,6 +2726,26 @@ static void send_json_msgq(gdata_t *gdata, cs_msg_t **csmsgq)
 			free(csmsg);
 		}
 	}
+}
+
+/* Drop a proxy whose upstream isn't reading the shares sent to it, along with
+ * those it has queued */
+static void drop_stalled_proxy(gdata_t *gdata, cs_msg_t **csmsgq, proxy_instance_t *proxy)
+{
+	cs_msg_t *csmsg, *tmp;
+
+	LOGWARNING("Proxy %d:%d %s has %d KiB of shares unsent, reconnecting", proxy->id,
+		   proxy->subid, proxy->url, PROXYSEND_MAX_BYTES >> 10);
+	DL_FOREACH_SAFE(*csmsgq, csmsg, tmp) {
+		if (csmsg->proxy != proxy)
+			continue;
+		DL_DELETE(*csmsgq, csmsg);
+		free(csmsg->buf);
+		free(csmsg);
+	}
+	proxy->sending = NULL;
+	proxy->send_bytes = 0;
+	disable_subproxy(gdata, proxy->parent, proxy);
 }
 
 static void add_yyjson_msgq(cs_msg_t **csmsgq, proxy_instance_t *proxy, yyjson_mut_doc *doc)
@@ -2734,8 +2760,9 @@ static void add_yyjson_msgq(cs_msg_t **csmsgq, proxy_instance_t *proxy, yyjson_m
 		free(csmsg);
 		return;
 	}
-	csmsg->len = len;
+	csmsg->size = csmsg->len = len;
 	csmsg->proxy = proxy;
+	proxy->send_bytes += len;
 	DL_APPEND(*csmsgq, csmsg);
 }
 
@@ -2863,6 +2890,8 @@ static void *proxy_send(void __maybe_unused *arg)
 		yyjson_mut_doc_set_root(doc, root);
 		add_yyjson_msgq(&csmsgq, subproxy, doc);
 		send_json_msgq(gdata, &csmsgq);
+		if (unlikely(subproxy->send_bytes > PROXYSEND_MAX_BYTES))
+			drop_stalled_proxy(gdata, &csmsgq, subproxy);
 	}
 	return NULL;
 }
