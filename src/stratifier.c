@@ -10,6 +10,7 @@
 #include "config.h"
 
 #include <arpa/inet.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -538,7 +539,6 @@ struct stratifier_data {
 
 	int64_t workbase_id;
 	int64_t blockchange_id;
-	int session_id;
 	char lasthash[68];
 	char lastswaphash[68];
 
@@ -4300,6 +4300,16 @@ static stratum_instance_t *__recruit_stratum_instance(sdata_t *sdata)
 	return client;
 }
 
+/* A client resumes its session by its id alone. Zero is no session. */
+static int new_session_id(void)
+{
+	int id = 0;
+
+	while (unlikely(getrandom(&id, sizeof(id), 0) != sizeof(id) || !id))
+		;
+	return id;
+}
+
 /* Enter with write instance_lock held, drops and grabs it again */
 static stratum_instance_t *__stratum_add_instance(int64_t id, const char *address,
 						  int server)
@@ -4309,9 +4319,9 @@ static stratum_instance_t *__stratum_add_instance(int64_t id, const char *addres
 	int64_t pass_id;
 
 	client = __recruit_stratum_instance(sdata);
-	/* SV1 and SV2 clients are added from different threads */
-	client->session_id = ++sdata->session_id;
 	ck_wunlock(&sdata->instance_lock);
+
+	client->session_id = new_session_id();
 
 	/* Fake a share time at startup to prevent client being dropped for
 	 * being idle. */
@@ -11655,7 +11665,6 @@ void *stratifier(void *arg)
 
 	randomiser = time(NULL);
 	sdata->enonce1_64 = htole64(randomiser);
-	sdata->session_id = randomiser;
 	/* Set the initial id to time as high bits so as to not send the same
 	 * id on restarts */
 	randomiser <<= 32;
