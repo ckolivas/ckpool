@@ -410,6 +410,7 @@ struct proxy_base {
 	uchar enonce1bin[16];
 	int enonce1constlen;
 	int enonce1varlen;
+	uint64_t enonce1_64; /* Last given to a client of this proxy */
 
 	int nonce2len;
 	int enonce2varlen;
@@ -5926,8 +5927,8 @@ static void __fill_enonce1data(const workbase_t *wb, stratum_instance_t *client)
  * Needs to be entered with client holding a ref count. */
 static bool new_enonce1(sdata_t *ckp_sdata, sdata_t *sdata, stratum_instance_t *client)
 {
+	uint64_t enonce1, *last_enonce1;
 	proxy_t *proxy = NULL;
-	uint64_t enonce1;
 
 	if (ckpool.proxy) {
 		if (!ckp_sdata->proxy)
@@ -5961,9 +5962,18 @@ static bool new_enonce1(sdata_t *ckp_sdata, sdata_t *sdata, stratum_instance_t *
 		LOGWARNING("Proxy reached max clients %"PRId64, proxy->max_clients);
 		return false;
 	}
-	enonce1 = le64toh(ckp_sdata->enonce1_64);
+	last_enonce1 = &ckp_sdata->enonce1_64;
+	if (proxy) {
+		/* Each proxy counts its own, as max_clients is all the values
+		 * that fit, so ones used by other proxies would make them
+		 * repeat before it's reached */
+		last_enonce1 = &proxy->enonce1_64;
+		if (!*last_enonce1)
+			*last_enonce1 = ckp_sdata->enonce1_64;
+	}
+	enonce1 = le64toh(*last_enonce1);
 	enonce1++;
-	client->enonce1_64 = ckp_sdata->enonce1_64 = htole64(enonce1);
+	client->enonce1_64 = *last_enonce1 = htole64(enonce1);
 	if (proxy) {
 		client->proxy = proxy;
 		proxy->clients++;
