@@ -12,12 +12,22 @@
 
 #include "config.h"
 
+/* What the messages received from one client and not yet handled amount to.
+ * Each such message holds a reference, so it can outlive the client. */
+typedef struct recvq recvq_t;
+
+/* Add a message of this size to a client's recvq, which may be NULL */
+void connector_recvq_add(recvq_t *recvq, const int64_t size);
+/* Remove it again once handled. Call with no locks held. */
+void connector_recvq_done(recvq_t *recvq, const int64_t size);
+
 int64_t connector_newclientid(void);
 void connector_upstream_msg(char *msg);
-void _connector_add_yymessage(yyjson_mut_doc *doc, const char *file,
-			     const char *func, const int line);
-#define connector_add_yymessage(doc) \
-	_connector_add_yymessage(doc, __FILE__, __func__, __LINE__)
+/* Takes over the caller's place in recvq, if any */
+void _connector_add_yymessage(yyjson_mut_doc *doc, recvq_t *recvq, const int64_t size,
+			     const char *file, const char *func, const int line);
+#define connector_add_yymessage(doc, recvq, size) \
+	_connector_add_yymessage(doc, recvq, size, __FILE__, __func__, __LINE__)
 char *connector_stats(void *data, const int runtime);
 void connector_send_fd(const int fdno, const int sockd);
 void *connector(void *arg);

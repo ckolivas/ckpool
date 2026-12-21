@@ -107,6 +107,10 @@ struct json_params {
 	yyjson_mut_val *yyid_val;
 
 	int64_t client_id;
+
+	/* As in smsg */
+	recvq_t *recvq;
+	int64_t recvq_size;
 };
 
 typedef struct json_params json_params_t;
@@ -119,10 +123,15 @@ struct shareq_item {
 
 static void discard_json_params(json_params_t *jp);
 
-/* Stratum json messages with their associated client id */
+/* Stratum json messages with their associated client id, received or sent */
 struct smsg {
 	yyjson_mut_doc *doc;
 	int64_t client_id;
+
+	/* What a received message, or the reply to one, has added to its
+	 * client's recvq, if any */
+	recvq_t *recvq;
+	int64_t recvq_size;
 };
 
 typedef struct smsg smsg_t;
@@ -4597,6 +4606,18 @@ static void stratum_broadcast(sdata_t *sdata, yyjson_mut_doc *doc, const int msg
 }
 
 
+/* The recvq of the message this thread is handling, if any. Replies to it are
+ * part of that until they're sent, so a client can't have any more of them
+ * waiting than it can messages. */
+static __thread recvq_t *reply_recvq;
+static __thread int64_t reply_size;
+
+static void handle_recvq(recvq_t *recvq, const int64_t size)
+{
+	reply_recvq = recvq;
+	reply_size = size;
+}
+
 static void stratum_add_yysend(sdata_t *sdata, yyjson_mut_doc *doc, const int64_t client_id,
 			       const int msg_type)
 
@@ -4631,6 +4652,9 @@ static void stratum_add_yysend(sdata_t *sdata, yyjson_mut_doc *doc, const int64_
 	msg = ckzalloc(sizeof(smsg_t));
 	msg->doc = doc;
 	msg->client_id = client_id;
+	msg->recvq = reply_recvq;
+	msg->recvq_size = reply_size;
+	connector_recvq_add(msg->recvq, msg->recvq_size);
 	if (likely(ckmsgq_add(sdata->ssends, msg)))
 		return;
 	yyjson_mut_doc_free(doc);
@@ -8901,6 +8925,20 @@ static json_params_t
 	return jp;
 }
 
+/* A message still waiting to be handled as jp remains part of its client's
+ * recvq. */
+static json_params_t
+*create_msg_params(const smsg_t *msg, yyjson_mut_val *method, yyjson_mut_val *params,
+		   yyjson_mut_val *id_val)
+{
+	json_params_t *jp = create_yyjson_params(msg->client_id, method, params, id_val);
+
+	jp->recvq = msg->recvq;
+	jp->recvq_size = msg->recvq_size;
+	connector_recvq_add(jp->recvq, jp->recvq_size);
+	return jp;
+}
+
 /* Implement support for the diff in the params as well as the originally
  * documented form of placing diff within the method. Needs to be entered with
  * client holding a ref count. */
@@ -9036,7 +9074,7 @@ static void add_remote_server(sdata_t *sdata, stratum_instance_t *client)
 }
 
 /* Enter with client holding ref count */
-static void parse_method(sdata_t *sdata, stratum_instance_t *client,
+static void parse_method(sdata_t *sdata, const smsg_t *msg, stratum_instance_t *client,
 			 const int64_t client_id, yyjson_mut_val *id_val, yyjson_mut_val *method_val,
 			 yyjson_mut_val *params_val)
 {
@@ -9047,7 +9085,7 @@ static void parse_method(sdata_t *sdata, stratum_instance_t *client,
 	 * most common messages will be shares so look for those first */
 	method = yyjson_mut_get_str(method_val);
 	if (likely(cmdmatch(method, "mining.submit") && client->authorised)) {
-		json_params_t *jp = create_yyjson_params(client_id, method_val, params_val, id_val);
+		json_params_t *jp = create_msg_params(msg, method_val, params_val, id_val);
 
 		if (!stratifier_queue_share_work(false, jp))
 			discard_json_params(jp);
@@ -9181,6 +9219,7 @@ static void parse_method(sdata_t *sdata, stratum_instance_t *client,
 	 * some broken stratum implementations do that and we can handle it. */
 	if (cmdmatch(method, "mining.auth")) {
 		bool held = false, dup = false;
+		recvq_t *recvq = NULL;
 		json_params_t *jp;
 
 		if (unlikely(client->authorised)) {
@@ -9188,7 +9227,7 @@ static void parse_method(sdata_t *sdata, stratum_instance_t *client,
 				client->identity, client->address);
 			return;
 		}
-		jp = create_yyjson_params(client_id, method_val, params_val, id_val);
+		jp = create_msg_params(msg, method_val, params_val, id_val);
 		/* Messages are handled on several threads, so an authorise sent
 		 * straight after subscribing can be handled before subscribing
 		 * has finished, or even started, and fail for want of it. Hold
@@ -9196,13 +9235,18 @@ static void parse_method(sdata_t *sdata, stratum_instance_t *client,
 		 * and another meanwhile is discarded rather than handled first. */
 		ck_wlock(&sdata->instance_lock);
 		if (!client->subscribed || client->subscribing) {
-			if (!client->pending_auth)
+			if (!client->pending_auth) {
+				/* It can wait for as long as the client likes,
+				 * so it no longer counts in its recvq */
+				recvq = jp->recvq;
+				jp->recvq = NULL;
 				client->pending_auth = jp;
-			else
+			} else
 				dup = true;
 			held = true;
 		}
 		ck_wunlock(&sdata->instance_lock);
+		connector_recvq_done(recvq, msg->recvq_size);
 		if (unlikely(dup)) {
 			LOGINFO("Client %s %s sent another authorise before subscribing",
 				client->identity, client->address);
@@ -9258,7 +9302,7 @@ static void parse_method(sdata_t *sdata, stratum_instance_t *client,
 
 	/* Covers both get_transactions and get_txnhashes */
 	if (cmdmatch(method, "mining.get")) {
-		json_params_t *jp = create_yyjson_params(client_id, method_val, params_val, id_val);
+		json_params_t *jp = create_msg_params(msg, method_val, params_val, id_val);
 
 		ckmsgq_add(sdata->stxnq, jp);
 		return;
@@ -9273,6 +9317,7 @@ static void free_smsg(smsg_t *msg)
 {
 	if (msg->doc)
 		yyjson_mut_doc_free(msg->doc);
+	connector_recvq_done(msg->recvq, msg->recvq_size);
 	free(msg);
 }
 
@@ -10077,7 +10122,7 @@ static void parse_instance_msg(sdata_t *sdata, smsg_t *msg, stratum_instance_t *
 			LOGWARNING("%d Second delay waiting for bitcoind at startup", delays / 10);
 	}
 
-	parse_method(sdata, client, client_id, id_val, method, params);
+	parse_method(sdata, msg, client, client_id, id_val, method, params);
 }
 
 static void srecv_process(smsg_t *msg)
@@ -10096,6 +10141,7 @@ static void srecv_process(smsg_t *msg)
 		LOGWARNING("srecv_process received NULL msg!");
 		return;
 	}
+	handle_recvq(msg->recvq, msg->recvq_size);
 
 	doc = msg->doc;
 	if (unlikely(!doc)) {
@@ -10232,11 +10278,13 @@ static void srecv_process(smsg_t *msg)
 		parse_instance_msg(sdata, msg, client);
 	dec_instance_ref(sdata, client);
 out:
+	handle_recvq(NULL, 0);
 	free_smsg(msg);
 	free(buf);
 }
 
-void _stratifier_add_yyrecv(yyjson_mut_doc *doc, const char *file, const char *func, const int line)
+void _stratifier_add_yyrecv(yyjson_mut_doc *doc, recvq_t *recvq, const int64_t size,
+			    const char *file, const char *func, const int line)
 {
 	sdata_t *sdata;
 	smsg_t *msg;
@@ -10248,6 +10296,8 @@ void _stratifier_add_yyrecv(yyjson_mut_doc *doc, const char *file, const char *f
 	sdata = ckpool.sdata;
 	msg = ckzalloc(sizeof(smsg_t));
 	msg->doc = doc;
+	msg->recvq = recvq;
+	msg->recvq_size = size;
 	ckmsgq_add(sdata->srecvs, msg);
 }
 
@@ -10266,7 +10316,7 @@ static void ssend_process(smsg_t *msg)
 	 * connector process to be delivered */
 	root = yyjson_mut_doc_get_root(doc);
 	yyjson_mut_obj_add_sint(doc, root, "client_id", msg->client_id);
-	connector_add_yymessage(doc);
+	connector_add_yymessage(doc, msg->recvq, msg->recvq_size);
 
 	/* The connector will free msg->doc */
 	free(msg);
@@ -10276,6 +10326,7 @@ static void discard_json_params(json_params_t *jp)
 {
 	if (jp->doc)
 		yyjson_mut_doc_free(jp->doc);
+	connector_recvq_done(jp->recvq, jp->recvq_size);
 	free(jp);
 }
 
@@ -10308,6 +10359,7 @@ static void sshare_process_sv1(json_params_t *jp)
 	bool result;
 
 	client_id = jp->client_id;
+	handle_recvq(jp->recvq, jp->recvq_size);
 
 	client = ref_instance_by_id(sdata, client_id);
 	if (unlikely(!client)) {
@@ -10338,6 +10390,7 @@ static void sshare_process_sv1(json_params_t *jp)
 out_decref:
 	dec_instance_ref(sdata, client);
 out:
+	handle_recvq(NULL, 0);
 	discard_json_params(jp);
 }
 
@@ -10411,6 +10464,7 @@ static void sauth_process(json_params_t *jp)
 	bool ret;
 
 	client_id = jp->client_id;
+	handle_recvq(jp->recvq, jp->recvq_size);
 
 	client = preauth_ref_instance_by_id(sdata, client_id);
 	if (unlikely(!client)) {
@@ -10467,6 +10521,7 @@ static void sauth_process(json_params_t *jp)
 out:
 	dec_instance_ref(sdata, client);
 out_noclient:
+	handle_recvq(NULL, 0);
 	discard_json_params(jp);
 
 }
@@ -10511,6 +10566,7 @@ static void send_transactions(json_params_t *jp)
 	char *hashes;
 	time_t now_t;
 
+	handle_recvq(jp->recvq, jp->recvq_size);
 	if (unlikely(!msg || !strlen(msg))) {
 		LOGWARNING("send_transactions received null method");
 		goto out;
@@ -10590,6 +10646,7 @@ out_send:
 	yyjson_mut_doc_set_root(doc, root);
 	stratum_add_yysend(sdata, doc, jp->client_id, SM_TXNSRESULT);
 out:
+	handle_recvq(NULL, 0);
 	if (client)
 		dec_instance_ref(sdata, client);
 	discard_json_params(jp);

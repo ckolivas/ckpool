@@ -20,6 +20,7 @@
 #include "libckpool.h"
 #include "uthash.h"
 #include "utlist.h"
+#include "connector.h"
 #include "stratifier.h"
 #include "generator.h"
 #ifdef HAVE_SV2
@@ -47,6 +48,20 @@ typedef struct client_instance client_instance_t;
 typedef struct sender_send sender_send_t;
 typedef struct share share_t;
 typedef struct redirect redirect_t;
+
+struct recvq {
+	int64_t client_id;
+	int64_t size;
+	int refs; /* The client's and one for each message */
+	bool paused; /* Not reading from the client until enough is handled */
+};
+
+/* A message from the stratifier for a client, and the recvq it's part of */
+typedef struct yymessage {
+	yyjson_mut_doc *doc;
+	recvq_t *recvq;
+	int64_t size;
+} yymessage_t;
 
 struct client_instance {
 	/* For clients hashtable */
@@ -80,6 +95,11 @@ struct client_instance {
 
 	char *buf;
 	unsigned long bufofs;
+
+	recvq_t *recvq;
+	/* buf may hold more messages, left there as recvq is full. Only used
+	 * by the thread reading from this client. */
+	bool unparsed;
 
 	/* Are we currently sending a blocked message from this client */
 	sender_send_t *sending;
@@ -288,6 +308,59 @@ static void dec_instance_ref(cdata_t *cdata, client_instance_t *client)
 	ck_wunlock(&cdata->lock);
 }
 
+/* What a client may have waiting to be handled before no more is read from it,
+ * those relaying many clients being allowed more. */
+#define RECVQ_SIZE		(128 << 10)
+#define RECVQ_SIZE_RELAY	(16 << 20)
+
+/* An estimate of the memory a message of len bytes takes once parsed */
+static int64_t recvq_msgsize(const int len)
+{
+	return 1024 + (int64_t)len * 8;
+}
+
+static recvq_t *create_recvq(const int64_t client_id)
+{
+	recvq_t *recvq = ckzalloc(sizeof(recvq_t));
+
+	recvq->client_id = client_id;
+	recvq->refs = 1;
+	return recvq;
+}
+
+static void put_recvq(recvq_t *recvq)
+{
+	if (!__atomic_sub_fetch(&recvq->refs, 1, __ATOMIC_ACQ_REL))
+		dealloc(recvq);
+}
+
+void connector_recvq_add(recvq_t *recvq, const int64_t size)
+{
+	if (!recvq)
+		return;
+	__atomic_add_fetch(&recvq->refs, 1, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&recvq->size, size, __ATOMIC_SEQ_CST);
+}
+
+/* Returns true for only one caller, which then has to resume the client */
+static bool recvq_unpause(recvq_t *recvq)
+{
+	return __atomic_exchange_n(&recvq->paused, false, __ATOMIC_SEQ_CST);
+}
+
+static bool recvq_full(const client_instance_t *client)
+{
+	const int64_t max = client->remote || client->passthrough ? RECVQ_SIZE_RELAY : RECVQ_SIZE;
+
+	return __atomic_load_n(&client->recvq->size, __ATOMIC_SEQ_CST) > max;
+}
+
+/* Any client can be resumed once this little is waiting */
+static bool recvq_low(const recvq_t *recvq)
+{
+	return __atomic_load_n(&recvq->size, __ATOMIC_SEQ_CST) <= RECVQ_SIZE / 2;
+}
+
 /* Recruit a client structure from a recycled one if available, creating a
  * new structure only if we have none to reuse. */
 static client_instance_t *recruit_client(cdata_t *cdata)
@@ -318,6 +391,8 @@ static void __recycle_client(cdata_t *cdata, client_instance_t *client)
 	share_t *share, *tmp;
 
 	dealloc(client->buf);
+	if (client->recvq)
+		put_recvq(client->recvq);
 	DL_FOREACH_SAFE(client->shares, share, tmp) {
 		cdata->redirector_shares--;
 		dealloc(share);
@@ -548,6 +623,7 @@ static int accept_client(cdata_t *cdata, const int epfd, const uint64_t server)
 
 	ck_wlock(&cdata->lock);
 	client->id = cdata->client_ids++;
+	client->recvq = create_recvq(client->id);
 	/* We increase the ref count on this client as epoll creates a pointer
 	 * to it. We drop that reference when the client is dropped, removing
 	 * it from the epoll list. */
@@ -1251,6 +1327,10 @@ static bool parse_client_msg(cdata_t *cdata, client_instance_t *client)
 		return parse_client_msg_sv2(cdata, client);
 #endif
 
+	if (unlikely(client->unparsed)) {
+		client->unparsed = false;
+		goto reparse;
+	}
 retry:
 	if (unlikely(client->bufofs > MAX_MSGSIZE)) {
 		/* Remote and passthrough clients are allowed a larger but
@@ -1375,11 +1455,12 @@ reparse:
 		 * do this unlocked as the occasional false negative can be
 		 * filtered by the stratifier. */
 		if (likely(!client->invalid)) {
-			if (!ckpool.passthrough)
-				stratifier_add_yyrecv(doc);
-			else if (ckpool.node)
-				stratifier_add_yyrecv(doc);
-			else if (ckpool.passthrough)
+			if (!ckpool.passthrough || ckpool.node) {
+				const int64_t size = recvq_msgsize(buflen);
+
+				connector_recvq_add(client->recvq, size);
+				stratifier_add_yyrecv(doc, client->recvq, size);
+			} else if (ckpool.passthrough)
 				generator_add_send(doc);
 		} else
 			yyjson_mut_doc_free(doc);
@@ -1392,6 +1473,10 @@ next_msg:
 		memmove(client->buf, client->buf + buflen, client->bufofs);
 	client->buf[client->bufofs] = '\0';
 
+	if (unlikely(recvq_full(client))) {
+		client->unparsed = true;
+		return true;
+	}
 	if (client->bufofs)
 		goto reparse;
 	goto retry;
@@ -1464,8 +1549,53 @@ static bool redirect_matches(cdata_t *cdata, client_instance_t *client)
 	return redirect;
 }
 
+/* Handled messages have made room for more from a client that was paused. As
+ * what it has sent may already be in its buffer, read from it regardless of
+ * whether its socket has any more. */
+static void resume_client(const int64_t id)
+{
+	cdata_t *cdata = ckpool.cdata;
+	client_instance_t *client = ref_client_by_id(cdata, id);
+	struct epoll_event *event;
+
+	if (!client)
+		return;
+	dec_instance_ref(cdata, client);
+	event = ckzalloc(sizeof(struct epoll_event));
+	event->data.u64 = id;
+	event->events = EPOLLIN;
+	ckmsgq_add(cdata->cevents, event);
+}
+
+void connector_recvq_done(recvq_t *recvq, const int64_t size)
+{
+	if (!recvq)
+		return;
+	__atomic_sub_fetch(&recvq->size, size, __ATOMIC_SEQ_CST);
+	if (unlikely(recvq_low(recvq) && recvq_unpause(recvq)))
+		resume_client(recvq->client_id);
+	put_recvq(recvq);
+}
+
+/* Stop reading from a client whose recvq is full, returning false if it has
+ * since been handled. Once this returns true, another thread can resume the
+ * client at any time. */
+static bool pause_client(client_instance_t *client)
+{
+	recvq_t *recvq = client->recvq;
+
+	LOGDEBUG("Client id %"PRId64" paused with %"PRId64" bytes queued", client->id,
+		 recvq->size);
+	__atomic_store_n(&recvq->paused, true, __ATOMIC_SEQ_CST);
+	/* The last of it may have been handled before paused was set */
+	if (recvq_low(recvq) && recvq_unpause(recvq))
+		return false;
+	return true;
+}
+
 static void client_event_processor(struct epoll_event *event)
 {
+	bool paused = false;
 	const uint32_t events = event->events;
 	const uint64_t id = event->data.u64;
 	cdata_t *cdata = ckpool.cdata;
@@ -1481,10 +1611,14 @@ static void client_event_processor(struct epoll_event *event)
 	if (likely(events & EPOLLIN)) {
 		/* Rearm the client for epoll events if we have successfully
 		 * parsed a message from it */
-		if (unlikely(!parse_client_msg(cdata, client))) {
-			invalidate_client(cdata, client);
-			goto out;
-		}
+		do {
+			if (unlikely(!parse_client_msg(cdata, client))) {
+				invalidate_client(cdata, client);
+				goto out;
+			}
+			if (unlikely(client->unparsed))
+				paused = pause_client(client);
+		} while (unlikely(!paused && client->unparsed));
 	}
 	if (unlikely(events & EPOLLERR)) {
 		socklen_t errlen = sizeof(int);
@@ -1511,8 +1645,9 @@ static void client_event_processor(struct epoll_event *event)
 		invalidate_client(cdata, client);
 	}
 out:
-	if (likely(!client->invalid)) {
-		/* Rearm the fd in the epoll list if it's still active */
+	if (likely(!client->invalid && !paused)) {
+		/* Rearm the fd in the epoll list if it's still active. If
+		 * paused, that's done once it's resumed. */
 		event->data.u64 = id;
 		event->events = EPOLLIN | EPOLLRDHUP | EPOLLONESHOT;
 		epoll_ctl(cdata->epfd, EPOLL_CTL_MOD, client->fd, event);
@@ -2181,7 +2316,7 @@ _send_client_yyjson(cdata_t *cdata, int64_t client_id, yyjson_mut_doc *doc,
 		yyjson_mut_obj_add_str(tmp_doc, root, "address", client->address_name);
 		yyjson_mut_obj_add_sint(tmp_doc, root, "server", client->server);
 		dec_instance_ref(cdata, client);
-		stratifier_add_yyrecv(tmp_doc);
+		stratifier_add_yyrecv(tmp_doc, NULL, 0);
 	}
 	msg = yyjson_mut_write(doc, YYJSON_WRITE_NEWLINE_AT_END, NULL);
 	send_client(cdata, client_id, msg);
@@ -2423,15 +2558,14 @@ out:
 	return ret;
 }
 
-static void client_yymessage_processor(yyjson_mut_doc *doc)
+static void send_yymessage(cdata_t *cdata, yyjson_mut_doc *doc)
 {
-	cdata_t *cdata = ckpool.cdata;
 	client_instance_t *client;
 	yyjson_mut_val *root;
 	int64_t client_id;
 
 	if (unlikely(!doc)) {
-		LOGWARNING("client_yymessage_processor received NULL doc");
+		LOGWARNING("send_yymessage received NULL doc");
 		return;
 	}
 	root = yyjson_mut_doc_get_root(doc);
@@ -2486,18 +2620,31 @@ static void client_yymessage_processor(yyjson_mut_doc *doc)
 	send_client_yyjson(cdata, client_id, doc);
 }
 
-void _connector_add_yymessage(yyjson_mut_doc *doc, const char *file,
-			     const char *func, const int line)
+static void client_yymessage_processor(yymessage_t *msg)
+{
+	send_yymessage(ckpool.cdata, msg->doc);
+	connector_recvq_done(msg->recvq, msg->size);
+	free(msg);
+}
+
+void _connector_add_yymessage(yyjson_mut_doc *doc, recvq_t *recvq, const int64_t size,
+			     const char *file, const char *func, const int line)
 {
 	cdata_t *cdata = ckpool.cdata;
+	yymessage_t *msg;
 
 	if (unlikely(!doc)) {
 		LOGWARNING("_connector_add_yymessage received NULL doc from %s %s:%d",
 			   file, func, line);
+		connector_recvq_done(recvq, size);
 		return;
 	}
 
-	ckmsgq_add(cdata->cympq, doc);
+	msg = ckalloc(sizeof(yymessage_t));
+	msg->doc = doc;
+	msg->recvq = recvq;
+	msg->size = size;
+	ckmsgq_add(cdata->cympq, msg);
 }
 
 /* Send the passthrough the terminate node.method */
@@ -2639,7 +2786,7 @@ retry:
 		if (likely(sdoc)) {
 			yyjson_mut_doc *doc = yyjson_doc_mut_copy(sdoc, &ckyyalc);
 			yyjson_doc_free(sdoc);
-			ckmsgq_add(cdata->cympq, doc);
+			connector_add_yymessage(doc, NULL, 0);
 		}
 	} else if (cmdmatch(buf, "dropclient")) {
 		client_instance_t *client;
