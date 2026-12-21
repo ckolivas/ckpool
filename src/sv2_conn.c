@@ -20,8 +20,10 @@ static bool g_sv2_keys_ready;
 
 /*
  * Per-source handshake throttle, see address_source() for what a source is.
- * - Rate window: max SV2_HS_MAX_PER_MIN starts per source per 60s.
- * - Global: max SV2_HS_MAX_GLOBAL concurrent in-flight handshakes.
+ * - Rate window: max SV2_HS_MAX_PER_MIN starts per source per 60s. There is no
+ *   limit on all sources together, as only one that sources waste could keep
+ *   others out. Unfinished handshakes hold no more than an idle connection, and
+ *   end after SV2_IDLE_HANDSHAKE_TIMEOUT.
  * - A source is forgotten once its window ends. Should more than
  *   SV2_HS_MAX_SOURCES be within their window at once, the oldest is forgotten
  *   early instead of refusing a new one. That only helps a peer with more
@@ -30,7 +32,6 @@ static bool g_sv2_keys_ready;
  */
 #define SV2_HS_MAX_SOURCES	65536
 #define SV2_HS_MAX_PER_MIN	30
-#define SV2_HS_MAX_GLOBAL	256
 #define SV2_HS_WINDOW_SECS	60
 /* Expired sources freed per handshake. Each adds at most one, so anything
  * over one keeps up while bounding the time spent under the lock. */
@@ -47,7 +48,6 @@ struct sv2_hs_source {
  * when its window starts. */
 static struct sv2_hs_source *g_hs;
 static mutex_t g_hs_lock;
-static int g_hs_global_inflight;
 static pthread_once_t g_hs_lock_once = PTHREAD_ONCE_INIT;
 
 static void hs_lock_init_once(void)
@@ -124,11 +124,8 @@ static struct sv2_hs_source *hs_get_locked(const char *source, time_t now)
 	return hs;
 }
 
-/*
- * Atomically enforce per-source rate + global inflight and reserve a slot.
- * Must run before sv2_conn_new() so ECDH cost is only paid after a grant.
- */
-bool sv2_handshake_try_reserve(const char *address_name)
+/* Must run before sv2_conn_new() so ECDH cost is only paid after a grant. */
+bool sv2_handshake_allowed(const char *address_name)
 {
 	char source[INET6_ADDRSTRLEN];
 	struct sv2_hs_source *hs;
@@ -140,26 +137,13 @@ bool sv2_handshake_try_reserve(const char *address_name)
 	address_source(source, address_name);
 	ensure_hs_lock();
 	mutex_lock(&g_hs_lock);
-	if (g_hs_global_inflight >= SV2_HS_MAX_GLOBAL)
-		goto out;
 	hs = hs_get_locked(source, now);
-	if (hs->count >= SV2_HS_MAX_PER_MIN)
-		goto out;
-	hs->count++;
-	g_hs_global_inflight++;
-	ok = true;
-out:
+	if (hs->count < SV2_HS_MAX_PER_MIN) {
+		hs->count++;
+		ok = true;
+	}
 	mutex_unlock(&g_hs_lock);
 	return ok;
-}
-
-void sv2_handshake_release(void)
-{
-	ensure_hs_lock();
-	mutex_lock(&g_hs_lock);
-	if (g_hs_global_inflight > 0)
-		g_hs_global_inflight--;
-	mutex_unlock(&g_hs_lock);
 }
 
 bool sv2_pre_session_expired(bool hs_inflight, time_t setup_time, bool has_channel,
@@ -204,7 +188,6 @@ struct sv2_conn *sv2_conn_new(const struct sv2_noise_server_keys *keys)
 	 * JD overrides via sv2_conn_set_rx_max() to SV2_MAX_JD_PAYLOAD scale.
 	 */
 	c->rx_max = sv2_rx_max_for_payload(SV2_MAX_MINING_PAYLOAD);
-	c->hs_inflight = false;	/* set by connector after try_reserve */
 	return c;
 }
 
@@ -222,8 +205,6 @@ void sv2_conn_free(struct sv2_conn *c)
 {
 	if (!c)
 		return;
-	if (c->hs_inflight)
-		sv2_handshake_release();
 	sv2_noise_session_free(c->noise);
 	dealloc(c->rx);
 	dealloc(c);
@@ -269,13 +250,7 @@ bool sv2_conn_feed(struct sv2_conn *c, const uint8_t *data, size_t len,
 		return false;
 
 	if (!sv2_noise_handshake_complete(c->noise)) {
-		if (!sv2_noise_handshake_read(c->noise, data, len, reply, reply_len))
-			return false;
-		if (sv2_noise_handshake_complete(c->noise) && c->hs_inflight) {
-			c->hs_inflight = false;
-			sv2_handshake_release();
-		}
-		return true;
+		return sv2_noise_handshake_read(c->noise, data, len, reply, reply_len);
 	}
 
 	if (!rx_append(c, data, len))

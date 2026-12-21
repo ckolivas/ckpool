@@ -569,12 +569,8 @@ static int accept_client(cdata_t *cdata, const int epfd, const uint64_t server)
 			recycle_client(cdata, client);
 			return 0;
 		}
-		/*
-		 * Reserve HS slot before keys/ECDH so rate limits cannot be
-		 * TOCTOUed past and expensive work is not free under flood.
-		 * Release on any failure path before hs_inflight is set.
-		 */
-		if (!sv2_handshake_try_reserve(client->address_name)) {
+		/* Before keys/ECDH, so expensive work is not free under flood */
+		if (!sv2_handshake_allowed(client->address_name)) {
 			LOGNOTICE("SV2 handshake rate-limited from %s", client->address_name);
 			Close(fd);
 			recycle_client(cdata, client);
@@ -582,7 +578,6 @@ static int accept_client(cdata_t *cdata, const int epfd, const uint64_t server)
 		}
 		if (!sv2_get_server_keys()) {
 			LOGERR("SV2 client rejected: server keys not initialised");
-			sv2_handshake_release();
 			Close(fd);
 			recycle_client(cdata, client);
 			return 0;
@@ -594,7 +589,6 @@ static int accept_client(cdata_t *cdata, const int epfd, const uint64_t server)
 		client->sv2c = sv2_conn_new(sv2_get_server_keys());
 		if (!client->sv2c) {
 			LOGERR("SV2 conn setup failed for %s", client->address_name);
-			sv2_handshake_release();
 			Close(fd);
 			recycle_client(cdata, client);
 			return 0;
@@ -607,8 +601,6 @@ static int accept_client(cdata_t *cdata, const int epfd, const uint64_t server)
 		if (client->sv2_jd)
 			sv2_conn_set_rx_max(client->sv2c,
 					    sv2_rx_max_for_payload(SV2_MAX_JD_PAYLOAD));
-		/* Slot owned by this conn until handshake complete or free */
-		client->sv2c->hs_inflight = true;
 		LOGNOTICE("SV2 %s client accepted from %s",
 			  client->sv2_jd ? "JD" : "mining", client->address_name);
 	}
@@ -1700,10 +1692,9 @@ static bool client_pre_session_expired(const client_instance_t *client,
 /* Reap sockets that connected but have never become a real session.
  * A stratum_instance_t is only created once a whole message reaches the
  * stratifier, so these are invisible to the stratifier's unauthorised client
- * reaper while still holding an fd and a maxclients slot - and for SV2, a slot
- * in the global handshake inflight limit, which dropping the client releases
- * via sv2_conn_free. SV2 is three-phase: Noise (10s from accept),
- * SetupConnection (60s from accept), then channel/token (60s from Success). */
+ * reaper while still holding an fd and a maxclients slot. SV2 is three-phase:
+ * Noise (10s from accept), SetupConnection (60s from accept), then
+ * channel/token (60s from Success). */
 static void reap_idle_clients(cdata_t *cdata)
 {
 	int64_t ids[IDLE_REAP_BATCH];

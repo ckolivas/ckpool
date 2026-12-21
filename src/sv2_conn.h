@@ -29,10 +29,6 @@ struct sv2_conn {
 	size_t rx_cap;
 	/* Hard ceiling for rx_cap growth (mining vs JD policy). */
 	size_t rx_max;
-	/* Handshake rate-limit bookkeeping (set by connector) */
-	bool handshake_started;
-	/* True while this conn holds a global in-flight handshake slot */
-	bool hs_inflight;
 };
 
 struct sv2_conn *sv2_conn_new(const struct sv2_noise_server_keys *keys);
@@ -58,15 +54,9 @@ bool sv2_init_server_keys(const char *authority_path, const char *static_path);
 void sv2_clear_server_keys(void);
 const struct sv2_noise_server_keys *sv2_get_server_keys(void);
 
-/*
- * Handshake DoS: atomically check per-source + global caps and reserve a slot
- * before expensive Noise keygen. On success the caller owns a global
- * in-flight slot and must call sv2_handshake_release() on complete or drop
- * (sv2_conn_free does this when hs_inflight is set).
- */
-bool sv2_handshake_try_reserve(const char *address_name);
-/* Release global in-flight handshake slot (complete or drop). */
-void sv2_handshake_release(void);
+/* Count a handshake against its source, before the Noise keygen. False if the
+ * source has started too many lately. */
+bool sv2_handshake_allowed(const char *address_name);
 
 /*
  * True if a Noise-complete-or-not SV2 socket has outlived its pre-session
