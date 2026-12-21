@@ -8635,20 +8635,25 @@ out_nowb:
 				client->identity, sdiff, diff, wdiffsuffix, hexhash);
 			submit = false;
 		}
-	}  else
+	} else {
 		LOGINFO("Rejected client %s invalid share %s", client->identity, SHARE_ERR(err));
+		/* Stale shares that met the share diff are still work done. */
+		if (err == SE_STALE && (submit || sdiff >= diff)) {
+			if (new_share(sdata, hash, id, false))
+				stale_credit = sdiff >= diff;
+			else
+				submit = false;
+		}
+	}
 
 	/* Submit share to upstream pool in proxy mode. We submit valid and
-	 * stale shares and filter out the rest. */
+	 * stale shares once each and filter out the rest. */
 	/* wb may have gone since put_workbase() */
 	if (wb_proxy && submit) {
 		LOGINFO("Submitting share upstream: %s", hexhash);
 		submit_share(client, id, nonce2, ntime, nonce, version_mask32);
 	}
 
-	/* Stale shares that met the share diff are still work done. */
-	if (err == SE_STALE && sdiff >= diff && new_share(sdata, hash, id, false))
-		stale_credit = true;
 	/* A share counts for the diff of its job, so one accepted only for
 	 * meeting a lower diff set since then counts for nothing. */
 	if (result || stale_credit)
