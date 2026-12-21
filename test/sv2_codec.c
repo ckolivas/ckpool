@@ -835,9 +835,30 @@ static void test_payload_policy_caps(void)
 	}
 }
 
+static void test_str_bytes(void)
+{
+	static const uint8_t ok[] = { 3, ' ', 'a', '~' };
+	uint8_t bad[] = { 3, 'a', 0, 'b' };
+	const uint8_t *p = ok;
+	char out[256];
+	int i, taken = 0;
+
+	expect(sv2_read_str0_255(&p, ok + sizeof(ok), out, sizeof(out)) &&
+	       !strcmp(out, " a~") && p == ok + sizeof(ok), "printable string");
+	for (i = 0; i < 256; i++) {
+		if (i >= 0x20 && i <= 0x7e)
+			continue;
+		bad[2] = i;
+		p = bad;
+		taken += sv2_read_str0_255(&p, bad + sizeof(bad), out, sizeof(out));
+	}
+	expect(!taken, "string with other bytes rejects");
+}
+
 int main(void)
 {
 	failures = 0;
+	test_str_bytes();
 	test_header_roundtrip();
 	test_setup_connection();
 	test_open_success_roundtrip();

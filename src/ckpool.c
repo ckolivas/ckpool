@@ -105,6 +105,18 @@ void get_timestamp(char *stamp)
 			tm.tm_sec, ms);
 }
 
+/* Keep a message to the one line, whatever text it quotes. Bytes over 0x7f are
+ * left alone as they're in UTF-8 names. */
+static void clean_logline(char *buf)
+{
+	char *p;
+
+	for (p = buf; *p; p++) {
+		if (unlikely((unsigned char)*p < 0x20 || *p == 0x7f))
+			*p = *p == '\t' ? ' ' : '?';
+	}
+}
+
 /* Log everything to the logfile, but display warnings on the console as well */
 void logmsg(int loglevel, const char *fmt, ...)
 {
@@ -112,6 +124,7 @@ void logmsg(int loglevel, const char *fmt, ...)
 	char *log, *buf = NULL;
 	char stamp[128];
 	va_list ap;
+	size_t len;
 
 	if (ckpool.loglevel < loglevel || !fmt)
 		return;
@@ -128,6 +141,11 @@ void logmsg(int loglevel, const char *fmt, ...)
 		fprintf(stderr, "Zero length string sent to logmsg\n");
 		goto out;
 	}
+	/* Some quote a message with its newline */
+	len = strlen(buf);
+	while (len > 1 && buf[len - 1] == '\n')
+		buf[--len] = '\0';
+	clean_logline(buf);
 	get_timestamp(stamp);
 	if (loglevel <= LOG_ERR && errno != 0)
 		ASPRINTF(&log, "%s %s with errno %d: %s\n", stamp, buf, errno, strerror(errno));

@@ -109,9 +109,11 @@ bool sv2_read_u256(const uint8_t **p, const uint8_t *end, uint8_t out[32])
 	return true;
 }
 
-bool sv2_read_str0_255(const uint8_t **p, const uint8_t *end, char *out, size_t outsz)
+/* With printable false other text is kept, for the caller to refuse by name */
+static bool read_str0_255(const uint8_t **p, const uint8_t *end, char *out, size_t outsz,
+			  const bool printable)
 {
-	uint8_t n;
+	uint8_t n, i;
 
 	if (!sv2_read_u8(p, end, &n))
 		return false;
@@ -119,13 +121,23 @@ bool sv2_read_str0_255(const uint8_t **p, const uint8_t *end, char *out, size_t 
 		return false;
 	if ((size_t)n + 1 > outsz)
 		return false;
-	/* Or it would be read as a shorter string than the one sent */
-	if (n && memchr(*p, '\0', n))
-		return false;
+	for (i = 0; i < n; i++) {
+		/* It would be read as a shorter string than the one sent */
+		if (!(*p)[i])
+			return false;
+		if (printable && ((*p)[i] < 0x20 || (*p)[i] > 0x7e))
+			return false;
+	}
 	memcpy(out, *p, n);
 	out[n] = '\0';
 	*p += n;
 	return true;
+}
+
+/* Spec 3.1: only printable ASCII, anything else is a protocol error */
+bool sv2_read_str0_255(const uint8_t **p, const uint8_t *end, char *out, size_t outsz)
+{
+	return read_str0_255(p, end, out, outsz, true);
 }
 
 bool sv2_read_b0_32(const uint8_t **p, const uint8_t *end, uint8_t *out, uint8_t *outlen)
@@ -314,7 +326,7 @@ bool sv2_decode_open_standard_channel(const uint8_t *payload, uint32_t len,
 
 	memset(out, 0, sizeof(*out));
 	if (!sv2_read_u32(&p, end, &out->request_id) ||
-	    !sv2_read_str0_255(&p, end, out->user_identity, sizeof(out->user_identity)) ||
+	    !read_str0_255(&p, end, out->user_identity, sizeof(out->user_identity), false) ||
 	    !sv2_read_f32(&p, end, &out->nominal_hash_rate) ||
 	    !sv2_read_u256(&p, end, out->max_target))
 		return false;
@@ -328,7 +340,7 @@ bool sv2_decode_open_extended_channel(const uint8_t *payload, uint32_t len,
 
 	memset(out, 0, sizeof(*out));
 	if (!sv2_read_u32(&p, end, &out->request_id) ||
-	    !sv2_read_str0_255(&p, end, out->user_identity, sizeof(out->user_identity)) ||
+	    !read_str0_255(&p, end, out->user_identity, sizeof(out->user_identity), false) ||
 	    !sv2_read_f32(&p, end, &out->nominal_hash_rate) ||
 	    !sv2_read_u256(&p, end, out->max_target) ||
 	    !sv2_read_u16(&p, end, &out->min_extranonce_size))
