@@ -5998,6 +5998,7 @@ static proxy_t *__best_subproxy(proxy_t *proxy)
 static sdata_t *select_sdata(sdata_t *ckp_sdata, const int userid)
 {
 	proxy_t *global, *proxy, *tmp, *best = NULL;
+	bool found = false;
 
 	if (!ckpool.proxy || ckpool.passthrough)
 		return ckp_sdata;
@@ -6012,12 +6013,17 @@ static sdata_t *select_sdata(sdata_t *ckp_sdata, const int userid)
 			continue;
 		if (proxy->userid > userid)
 			break;
+		found = true;
 		best = __best_subproxy(proxy);
 		if (best)
 			break;
 	}
 	mutex_unlock(&ckp_sdata->proxy_lock);
 
+	/* This user has no proxies of its own, leaving the global ones that
+	 * are chosen from without a userid. */
+	if (userid && !found)
+		return NULL;
 	if (!best) {
 		if (!userid)
 			LOGWARNING("Temporarily insufficient proxies to accept more clients");
