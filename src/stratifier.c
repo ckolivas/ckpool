@@ -2864,22 +2864,60 @@ static void __dec_subclients(sdata_t *sdata, const stratum_instance_t *client);
  * anything that found it, or a dropped client of it, holds it */
 #define RECORD_BURY_SECS	120
 
+/* The most workers a user keeps once some have no clients */
+#define USER_MAX_WORKERS	10000
+
+/* Seconds without a share after which a worker is no longer stored */
+#define WORKER_IDLE_SECS	600000
+
 /* Users and workers are permanent records, but one that has never had a share
  * accepted has nothing worth keeping, and an authorise with a new name makes
  * one, so once its last client goes it's buried: no longer found, and freed
  * later, as lookups and a dropped client's last users hold it unlocked. Caller
  * holds instance_lock. */
-static void __bury_worker(sdata_t *sdata, user_instance_t *user, worker_instance_t *worker)
+static void __bury_worker_record(sdata_t *sdata, user_instance_t *user, worker_instance_t *worker)
 {
-	if (!worker || worker->buried || worker->instance_count || worker->shares ||
-	    worker->last_share.tv_sec)
-		return;
 	DL_DELETE(user->worker_instances, worker);
 	HASH_DELETE(hh, user->worker_hash, worker);
 	worker->buried = true;
 	worker->buried_at = time(NULL);
 	worker->dead_next = sdata->dead_workers;
 	sdata->dead_workers = worker;
+}
+
+static void __bury_worker(sdata_t *sdata, user_instance_t *user, worker_instance_t *worker)
+{
+	if (!worker || worker->buried || worker->instance_count || worker->shares ||
+	    worker->last_share.tv_sec)
+		return;
+	__bury_worker_record(sdata, user, worker);
+}
+
+/* Bury the workers without clients of a user with too many, those idle long
+ * enough to no longer be stored first, then the oldest. Their shares remain
+ * counted in the user's. */
+static void trim_workers(sdata_t *sdata, user_instance_t *user)
+{
+	const time_t stored = time(NULL) - WORKER_IDLE_SECS;
+	worker_instance_t *worker, *tmp;
+	int excess, trimmed = 0, pass;
+
+	ck_wlock(&sdata->instance_lock);
+	excess = (int)HASH_COUNT(user->worker_hash) - USER_MAX_WORKERS;
+	for (pass = 0; pass < 2 && trimmed < excess; pass++) {
+		DL_FOREACH_SAFE(user->worker_instances, worker, tmp) {
+			if (trimmed >= excess)
+				break;
+			if (worker->instance_count || (!pass && worker->last_share.tv_sec > stored))
+				continue;
+			__bury_worker_record(sdata, user, worker);
+			trimmed++;
+		}
+	}
+	ck_wunlock(&sdata->instance_lock);
+
+	if (trimmed)
+		LOGNOTICE("Removed %d unused workers of user %s", trimmed, user->username);
 }
 
 /* As above, once it has no workers left either. A userproxy user keeps its
@@ -10968,6 +11006,10 @@ static void *statsupdate(void __maybe_unused *arg)
 			worker_instance_t *worker;
 			yyjson_mut_val *root;
 
+			/* Checked again with the lock held */
+			if (unlikely(HASH_COUNT(user->worker_hash) > USER_MAX_WORKERS))
+				trim_workers(sdata, user);
+
 			tv_time(&now);
 
 			/* Decay times per user */
@@ -10975,7 +11017,7 @@ static void *statsupdate(void __maybe_unused *arg)
 			/* Users restored at startup are unauthorised until they
 			 * reconnect, but their stored stats must keep decaying
 			 * until their workers would no longer be stored. */
-			if (!user->authorised && (!user->auth_time || per_tdiff > 600000))
+			if (!user->authorised && (!user->auth_time || per_tdiff > WORKER_IDLE_SECS))
 				continue;
 			/* Drop storage of users with no shares */
 			if (!user->last_share.tv_sec) {
@@ -11048,7 +11090,7 @@ static void *statsupdate(void __maybe_unused *arg)
 					mutex_unlock(&sdata->uastats_lock);
 					worker->idle = true;
 					/* Drop storage of workers idle for 1 week */
-					if (per_tdiff > 600000) {
+					if (per_tdiff > WORKER_IDLE_SECS) {
 						LOGDEBUG("Skipping inactive worker %s", worker->workername);
 						continue;
 					}
