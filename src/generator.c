@@ -152,6 +152,10 @@ struct proxy_instance {
 	proxy_instance_t *next; /* For dead and retiring proxy lists */
 	proxy_instance_t *prev; /* For dead and retiring proxy lists */
 	time_t retired;		/* When it went on the retiring list */
+	/* Threads that keep hold of it, under gdata->lock. It stays on the
+	 * retiring list until there are none. */
+	int users;
+	bool deleted;		/* No longer to be connected, by any thread */
 
 	connsock_t cs;
 	/* Held reading while cs.fd is used by any thread but the one with
@@ -237,8 +241,6 @@ struct proxy_instance {
 	/* Bytes proxy_send has queued for it, only used by that thread */
 	int64_t send_bytes;
 
-	pthread_t pth_precv;
-
 	ckmsgq_t *passsends;	// passthrough sends
 	/* Bytes queued on passsends, so an upstream that stops reading can't
 	 * have it grow without limit */
@@ -247,6 +249,7 @@ struct proxy_instance {
 	char_entry_t *recvd_lines; /* Linked list of unprocessed messages */
 
 	int epfd; /* Epoll fd used by the parent proxy */
+	bool own_epfd; /* It's this proxy's own, to close with it */
 
 	mutex_t proxy_lock; /* Lock protecting hashlist of proxies */
 	proxy_instance_t *parent; /* Parent proxy of subproxies */
@@ -1695,11 +1698,44 @@ static proxy_instance_t *create_subproxy(gdata_t *gdata, proxy_instance_t *proxi
 	return subproxy;
 }
 
-static void add_subproxy(proxy_instance_t *proxi, proxy_instance_t *subproxy)
+/* Returns false if the parent proxy has been deleted */
+static bool add_subproxy(proxy_instance_t *proxi, proxy_instance_t *subproxy)
 {
+	bool ret = false;
+
 	mutex_lock(&proxi->proxy_lock);
-	HASH_ADD(sh, proxi->subproxies, subid, sizeof(int), subproxy);
+	if (likely(!proxi->deleted)) {
+		HASH_ADD(sh, proxi->subproxies, subid, sizeof(int), subproxy);
+		ret = true;
+	}
 	mutex_unlock(&proxi->proxy_lock);
+
+	return ret;
+}
+
+/* Keep a proxy from being cleared while a thread has it for some time. Returns
+ * false if it's been deleted. */
+static bool hold_proxy(gdata_t *gdata, proxy_instance_t *proxy)
+{
+	bool ret = false;
+
+	mutex_lock(&gdata->lock);
+	if (likely(!proxy->deleted)) {
+		proxy->users++;
+		ret = true;
+	}
+	mutex_unlock(&gdata->lock);
+
+	return ret;
+}
+
+static void release_proxy(gdata_t *gdata, proxy_instance_t *proxy)
+{
+	mutex_lock(&gdata->lock);
+	proxy->users--;
+	/* Others may still have it from before it was let go */
+	proxy->retired = time(NULL);
+	mutex_unlock(&gdata->lock);
 }
 
 static proxy_instance_t *__subproxy_by_id(proxy_instance_t *proxy, const int subid)
@@ -1727,7 +1763,7 @@ static void __clear_retired_proxies(gdata_t *gdata)
 #endif
 		int connection = proxy->connection;
 
-		if (now - proxy->retired < PROXY_RETIRE_SECS)
+		if (proxy->users || now - proxy->retired < PROXY_RETIRE_SECS)
 			continue;
 		DL_DELETE(gdata->retiring_proxies, proxy);
 		dealloc(proxy->enonce1);
@@ -1737,6 +1773,8 @@ static void __clear_retired_proxies(gdata_t *gdata)
 		dealloc(proxy->pass);
 		dealloc(proxy->enonce1bin);
 		Close(proxy->cs.fd);
+		if (proxy->own_epfd)
+			Close(proxy->epfd);
 		/* connsock heap fields are not covered by the pointers above */
 		dealloc(proxy->cs.buf);
 		dealloc(proxy->cs.url);
@@ -3005,13 +3043,15 @@ bool generator_passthrough_sv2(void)
 void generator_add_send(yyjson_mut_doc *doc)
 {
 	gdata_t *gdata = ckpool.gdata;
+	proxy_instance_t *proxy;
 	char *buf;
 
 	if (!ckpool.passthrough) {
 		submit_share(gdata, doc);
 		return;
 	}
-	if (unlikely(!gdata->current_proxy)) {
+	proxy = gdata->current_proxy;
+	if (unlikely(!proxy)) {
 		LOGWARNING("No current proxy to send passthrough data to");
 		goto out;
 	}
@@ -3020,7 +3060,7 @@ void generator_add_send(yyjson_mut_doc *doc)
 		LOGWARNING("Unable to decode json in generator_add_send");
 		goto out;
 	}
-	passthrough_add_send(gdata->current_proxy, buf);
+	passthrough_add_send(proxy, buf);
 out:
 	yyjson_mut_doc_free(doc);
 }
@@ -4959,12 +4999,13 @@ static bool proxy_alive(proxy_instance_t *proxi, connsock_t *cs,
 			bool pinging)
 {
 	proxy_instance_t *parent = proxi->parent;
-	bool ret = false;
+	bool ret = false, deleted = false;
+	gdata_t *gdata = ckpool.gdata;
 
 	/* Has this proxy already been reconnected? */
 	if (proxi->alive)
 		return true;
-	if (proxi->disabled)
+	if (proxi->disabled || parent->deleted)
 		return false;
 
 	/* Serialise all send/recvs here with the cs semaphore */
@@ -5069,7 +5110,18 @@ out:
 		send_stratifier_deadproxy(proxi->id, proxi->subid);
 		drop_proxy_fd(proxi, cs);
 	}
+	/* Under the lock it's deleted under, so it can't be left alive */
+	mutex_lock(&gdata->lock);
+	if (unlikely(ret && parent->deleted)) {
+		deleted = true;
+		ret = false;
+	}
 	proxi->alive = ret;
+	mutex_unlock(&gdata->lock);
+	if (unlikely(deleted)) {
+		send_stratifier_delproxy(proxi->id, proxi->subid);
+		drop_proxy_fd(proxi, cs);
+	}
 	cksem_post(&cs->sem);
 
 	/* Decrease the parent's recruit count after sending the stratifier the
@@ -5094,28 +5146,29 @@ static void *proxy_recruit(void *arg)
 {
 	proxy_instance_t *proxy, *parent = (proxy_instance_t *)arg;
 	gdata_t *gdata = ckpool.gdata;
-	const int id = parent->id;
 	bool recruit, alive;
 
 	pthread_detach(pthread_self());
 
 	/* We do this in a separate thread so it's okay to sleep here */
-	if (parent->backoff) {
+	if (parent->backoff)
 		sleep(parent->backoff);
-		/* Deleted in the meantime */
-		if (proxy_by_id(gdata, id) != parent)
-			return NULL;
-	}
 
 retry:
 	recruit = false;
+	if (parent->deleted)
+		goto out;
 	proxy = create_subproxy(gdata, parent, parent->url, parent->baseurl);
 	alive = proxy_alive(proxy, &proxy->cs, false);
 	if (!alive) {
 		LOGNOTICE("Subproxy failed proxy_alive testing");
 		store_proxy(gdata, proxy);
-	} else
-		add_subproxy(parent, proxy);
+	} else if (unlikely(!add_subproxy(parent, proxy))) {
+		alive = proxy->alive = false;
+		send_stratifier_delproxy(proxy->id, proxy->subid);
+		shutdown_proxy_socket(parent, proxy);
+		store_proxy(gdata, proxy);
+	}
 
 	mutex_lock(&parent->proxy_lock);
 	if (alive && parent->recruit > 0)
@@ -5126,12 +5179,14 @@ retry:
 
 	if (recruit)
 		goto retry;
-
+out:
+	release_proxy(gdata, parent);
 	return NULL;
 }
 
 static void recruit_subproxies(proxy_instance_t *proxi, const int recruits)
 {
+	gdata_t *gdata = ckpool.gdata;
 	bool recruit = false;
 	pthread_t pth;
 
@@ -5142,7 +5197,10 @@ static void recruit_subproxies(proxy_instance_t *proxi, const int recruits)
 		proxi->recruit = recruits;
 	mutex_unlock(&proxi->proxy_lock);
 
-	if (recruit && unlikely(!try_create_pthread(&pth, proxy_recruit, proxi))) {
+	if (!recruit || unlikely(!hold_proxy(gdata, proxi)))
+		return;
+	if (unlikely(!try_create_pthread(&pth, proxy_recruit, proxi))) {
+		release_proxy(gdata, proxi);
 		LOGWARNING("Failed to create thread to recruit subproxies of proxy %d", proxi->id);
 		/* Reset so the next request will try again */
 		mutex_lock(&proxi->proxy_lock);
@@ -5177,6 +5235,7 @@ static void *proxy_reconnect(void *arg)
 		sleep(proxy->parent->backoff);
 	proxy_alive(proxy, cs, true);
 	proxy->reconnecting = false;
+	release_proxy(ckpool.gdata, proxy);
 	return NULL;
 }
 
@@ -5185,7 +5244,7 @@ static void reconnect_proxy(proxy_instance_t *proxi)
 {
 	pthread_t pth;
 
-	if (proxi->reconnecting)
+	if (proxi->reconnecting || unlikely(!hold_proxy(ckpool.gdata, proxi)))
 		return;
 	proxi->reconnecting = true;
 	create_pthread(&pth, proxy_reconnect, proxi);
@@ -5200,6 +5259,7 @@ static void *passthrough_recv(void *arg)
 	bool alive;
 
 	rename_proc("passrecv");
+	pthread_detach(pthread_self());
 
 	proxi->parent = proxi;
 	if (proxy_alive(proxi, cs, false))
@@ -5211,6 +5271,9 @@ static void *passthrough_recv(void *arg)
 		int ret;
 
 		while (!proxy_alive(proxi, cs, true)) {
+			/* What's queued for its sender keeps hold of it */
+			if (proxi->deleted)
+				return NULL;
 			alive = false;
 			sleep(5);
 		}
@@ -5295,6 +5358,7 @@ static void *proxy_recv(void *arg)
 		LOGEMERG("FATAL: Failed to create epoll in proxyrecv");
 		return NULL;
 	}
+	proxi->own_epfd = true;
 
 	if (proxy_alive(proxi, cs, false)) {
 		LOGWARNING("Proxy %d:%s connection established", proxi->id, proxi->url);
@@ -5309,7 +5373,7 @@ static void *proxy_recv(void *arg)
 
 	alive = proxi->alive;
 
-	while (42) {
+	while (!proxi->deleted) {
 		bool message = false, hup = false;
 		share_msg_t *share, *tmpshare;
 		/* Initialised: the timeout/error branch below reaches the drain
@@ -5324,6 +5388,8 @@ static void *proxy_recv(void *arg)
 		if (!proxi->alive) {
 			reconnect_proxy(proxi);
 			while (!subproxies_alive(proxi)) {
+				if (proxi->deleted)
+					goto out;
 				reconnect_proxy(proxi);
 				if (alive) {
 					reconnect_generator();
@@ -5487,7 +5553,11 @@ static void *proxy_recv(void *arg)
 		if (cs)
 			cksem_post(&cs->sem);
 	}
-
+out:
+	LOGNOTICE("Proxy %d:%s deleted", proxi->id, proxi->url);
+	/* It may have been the one in use */
+	reconnect_generator();
+	release_proxy(gdata, proxi);
 	return NULL;
 }
 
@@ -5534,7 +5604,13 @@ static void delete_proxy(gdata_t *gdata, proxy_instance_t *proxy);
 static void userproxy_connect(int *idp)
 {
 	gdata_t *gdata = ckpool.gdata;
-	proxy_instance_t *proxy = proxy_by_id(gdata, *idp);
+	proxy_instance_t *proxy;
+
+	mutex_lock(&gdata->lock);
+	HASH_FIND_INT(gdata->proxies, idp, proxy);
+	if (likely(proxy))
+		proxy->users++;
+	mutex_unlock(&gdata->lock);
 
 	free(idp);
 	if (unlikely(!proxy))
@@ -5542,7 +5618,7 @@ static void userproxy_connect(int *idp)
 	if (userproxy_replaced(gdata, proxy)) {
 		LOGNOTICE("Removing replaced proxy %d of user %s", proxy->id, proxy->auth);
 		delete_proxy(gdata, proxy);
-		return;
+		goto out;
 	}
 	if (proxy_alive(proxy, &proxy->cs, true))
 		proxy->next_try = 0;
@@ -5550,12 +5626,14 @@ static void userproxy_connect(int *idp)
 		LOGNOTICE("Removing proxy %d of user %s not authorised upstream",
 			  proxy->id, proxy->auth);
 		delete_proxy(gdata, proxy);
-		return;
+		goto out;
 	} else {
 		proxy->next_try = time(NULL) + (proxy->refusals ? USERPROXY_REFUSED_SECS :
 						MAX(proxy->backoff, 5));
 	}
 	proxy->reconnecting = false;
+out:
+	release_proxy(gdata, proxy);
 }
 
 /* Queue any userproxies due to be connected */
@@ -5704,20 +5782,29 @@ static void prepare_proxy(proxy_instance_t *proxi)
 	proxi->parent = proxi;
 	mutex_init(&proxi->proxy_lock);
 	add_subproxy(proxi, proxi);
-	if (proxi->global)
-		create_pthread(&proxi->pth_precv, proxy_recv, proxi);
+	if (proxi->global) {
+		pthread_t pth;
+
+		/* Held by the thread until the proxy is deleted */
+		if (likely(hold_proxy(ckpool.gdata, proxi)))
+			create_pthread(&pth, proxy_recv, proxi);
+	}
 }
 
+/* Returns NULL if there are none enabled to wait for */
 static proxy_instance_t *wait_best_proxy(gdata_t *gdata)
 {
 	proxy_instance_t *ret = NULL, *proxi, *tmp;
 	int retries = 0;
 
 	while (42) {
+		bool enabled = false;
+
 		mutex_lock(&gdata->lock);
 		HASH_ITER(hh, gdata->proxies, proxi, tmp) {
 			if (proxi->disabled || !proxi->global)
 				continue;
+			enabled = true;
 			if (proxi->alive || subproxies_alive(proxi)) {
 				if (!ret || proxi->id < ret->id)
 					ret = proxi;
@@ -5725,7 +5812,7 @@ static proxy_instance_t *wait_best_proxy(gdata_t *gdata)
 		}
 		mutex_unlock(&gdata->lock);
 
-		if (ret)
+		if (ret || !enabled)
 			break;
 		/* Send reject message if we are unable to find an active
 		 * proxy for more than 5 seconds */
@@ -5940,11 +6027,11 @@ static void delete_proxy(gdata_t *gdata, proxy_instance_t *proxy)
 		return;
 	}
 	HASH_DEL(gdata->proxies, proxy);
-	proxy->disabled = true;
-	/* Disable all its threads. A userproxy added without one, being non
-	 * global, has a zeroed pth_precv that must not be cancelled. */
-	if (proxy->pth_precv)
-		pthread_cancel(proxy->pth_precv);
+	/* Tells all its threads to finish with it */
+	proxy->disabled = proxy->deleted = true;
+	proxy->alive = false;
+	if (gdata->current_proxy == proxy)
+		gdata->current_proxy = NULL;
 	shutdown_proxy_socket(proxy, proxy);
 	mutex_unlock(&gdata->lock);
 
@@ -5957,6 +6044,8 @@ static void delete_proxy(gdata_t *gdata, proxy_instance_t *proxy)
 		mutex_unlock(&proxy->proxy_lock);
 
 		if (subproxy) {
+			subproxy->alive = false;
+			subproxy->disabled = true;
 			shutdown_proxy_socket(proxy, subproxy);
 			send_stratifier_delproxy(subproxy->id, subproxy->subid);
 			if (proxy != subproxy)
@@ -6375,8 +6464,12 @@ reconnect:
 	/* This does not necessarily mean we reconnect, but a change has
 	 * occurred and we need to reexamine the proxies. */
 	cproxy = wait_best_proxy(gdata);
-	if (!cproxy)
-		goto out;
+	if (unlikely(!cproxy)) {
+		/* Commands can still add or enable one */
+		LOGWARNING("No proxies enabled to connect to");
+		gdata->current_proxy = proxi = NULL;
+		goto retry;
+	}
 	if (proxi != cproxy) {
 		gdata->current_proxy = proxi = cproxy;
 		LOGWARNING("Successfully connected to pool %d %s as proxy%s",
@@ -6629,7 +6722,10 @@ static void proxy_mode(proc_instance_t *pi)
 	for (i = 0; i < ckpool.proxies; i++) {
 		proxy = __add_proxy(gdata, i);
 		if (ckpool.passthrough) {
-			create_pthread(&proxy->pth_precv, passthrough_recv, proxy);
+			pthread_t pth;
+
+			hold_proxy(gdata, proxy);
+			create_pthread(&pth, passthrough_recv, proxy);
 			proxy->passsends = create_ckmsgq("passsend", &passthrough_send);
 		} else
 			prepare_proxy(proxy);
