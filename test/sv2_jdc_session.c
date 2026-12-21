@@ -140,6 +140,22 @@ static void check_provide_limit(void)
 	dealloc(t);
 }
 
+/* Sending gives up on a peer that stops reading, or has gone */
+static void check_send_timeout(void)
+{
+	static const uint8_t buf[4 << 20];
+	time_t start = time(NULL);
+	int fds[2];
+
+	assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+	assert(write_length_timeout(fds[0], buf, 64, 1) == 64);
+	assert(write_length_timeout(fds[0], buf, sizeof(buf), 1) == -1);
+	assert(time(NULL) - start < 10);
+	close(fds[1]);
+	assert(write_length_timeout(fds[0], buf, 64, 1) == -1);
+	close(fds[0]);
+}
+
 static void *stale_sender(void __maybe_unused *arg)
 {
 	unsigned int i;
@@ -161,6 +177,7 @@ int main(void)
 	mutex_init(&sess.send_lock);
 	check_token_requests();
 	check_provide_limit();
+	check_send_timeout();
 	sess.generation = 2;
 	/* A stale sender must not touch a replacement connection's Noise state. */
 	sess.fd = 1;

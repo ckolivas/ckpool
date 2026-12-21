@@ -934,6 +934,11 @@ static int sess_readframe(uint8_t **plain, size_t *plainlen, float timeout)
 	}
 }
 
+/* How long a message may take to send, and how long to wait for others being
+ * sent before it. Both fail well before waiting on a lock is fatal. */
+#define SV2_JDC_SEND_SECS	30
+#define SV2_JDC_SEND_WAIT_SECS	20
+
 /* Encrypt and send one plaintext JD message. Single writer via send_lock. */
 static bool sess_send(uint64_t generation, uint8_t msg_type, const uint8_t *pay, size_t paylen)
 {
@@ -943,10 +948,19 @@ static bool sess_send(uint64_t generation, uint8_t msg_type, const uint8_t *pay,
 
 	if (!sv2_build_frame(0, msg_type, pay, (uint32_t)paylen, &frame, &flen))
 		return false;
-	mutex_lock(&sess.send_lock);
+	if (mutex_timedlock(&sess.send_lock, SV2_JDC_SEND_WAIT_SECS)) {
+		LOGNOTICE("JDC timed out waiting to send message 0x%02x", msg_type);
+		dealloc(frame);
+		return false;
+	}
 	if (sess.fd >= 0 && sess.noise && (!generation || generation == sess.generation) &&
-	    sv2_noise_encrypt_frame(sess.noise, frame, flen, &ct, &ctlen))
-		ret = (write_socket(sess.fd, ct, ctlen) == (int)ctlen);
+	    sv2_noise_encrypt_frame(sess.noise, frame, flen, &ct, &ctlen)) {
+		ret = (write_length_timeout(sess.fd, ct, ctlen, SV2_JDC_SEND_SECS) == (int)ctlen);
+		/* Nothing can follow a part of a message, so have the session
+		 * thread see it closed and reconnect */
+		if (!ret)
+			shutdown(sess.fd, SHUT_RDWR);
+	}
 	if (ret)
 		__atomic_store_n(&sess.tx_since_rx, true, __ATOMIC_RELAXED);
 	mutex_unlock(&sess.send_lock);
@@ -959,6 +973,9 @@ static void sess_disconnect(void)
 {
 	struct jdc_material drop;
 
+	/* Any message still being sent fails at once. Only this thread sets fd. */
+	if (sess.fd >= 0)
+		shutdown(sess.fd, SHUT_RDWR);
 	mutex_lock(&sess.send_lock);
 	mutex_lock(&jdc_lock);
 	sess.generation++;
@@ -1666,12 +1683,40 @@ void sv2_jdc_custom_dropped(const char *why)
 		  why ? why : "no reason given");
 }
 
+/* An encoded PushSolution to send */
+struct jdc_push {
+	uint64_t generation;
+	int height;
+	uint32_t nonce;
+	unsigned int extranonce_len;
+	size_t len;
+	uint8_t buf[SV2_PUSH_SOLUTION_MAX_BYTES];
+};
+
+static void send_push(struct jdc_push *push)
+{
+	if (sess_send(push->generation, SV2_MSG_PUSH_SOLUTION, push->buf, push->len)) {
+		LOGWARNING("JDC PushSolution sent for height %d nonce %08x enonce %u bytes",
+			   push->height, push->nonce, push->extranonce_len);
+	} else
+		LOGWARNING("JDC failed to send PushSolution for height %d", push->height);
+	dealloc(push);
+}
+
+static void *push_solution(void *arg)
+{
+	pthread_detach(pthread_self());
+	rename_proc("jdcpush");
+	send_push(arg);
+	return NULL;
+}
+
 void sv2_jdc_solved(const struct sv2_jdc_solution *sol)
 {
 	struct sv2_push_solution ps;
-	uint8_t buf[SV2_PUSH_SOLUTION_MAX_BYTES];
+	struct jdc_push *push = NULL;
 	char reason[128] = {}, debug[256] = {};
-	size_t plen = 0;
+	pthread_t pth;
 	int accepted = 0;
 	uint64_t generation;
 	bool ready;
@@ -1685,10 +1730,11 @@ void sv2_jdc_solved(const struct sv2_jdc_solution *sol)
 	mutex_unlock(&jdc_lock);
 
 	/*
-	 * PushSolution first: it is one socket write, where the local submit is a
-	 * validating RPC that connects the block and can take a while. The pool
-	 * rebuilds the block from the material we declared, so it needs the full
-	 * extranonce — channel prefix included — and the header as mined.
+	 * PushSolution goes from its own thread, as neither it nor the local
+	 * submit, a validating RPC that connects the block, should wait for the
+	 * other. The pool rebuilds the block from the material we declared, so it
+	 * needs the full extranonce — channel prefix included — and the header as
+	 * mined.
 	 */
 	memset(&ps, 0, sizeof(ps));
 	if (sol->extranonce_len > sizeof(ps.extranonce)) {
@@ -1702,14 +1748,18 @@ void sv2_jdc_solved(const struct sv2_jdc_solution *sol)
 		ps.ntime = sol->ntime;
 		ps.nbits = sol->nbits;
 		ps.version = sol->version;
-		if (ready && sv2_encode_push_solution(buf, sizeof(buf), &plen, &ps) &&
-		    sess_send(generation, SV2_MSG_PUSH_SOLUTION, buf, plen)) {
-			LOGWARNING("JDC PushSolution sent for height %d nonce %08x "
-				   "enonce %u bytes", sol->t->height, sol->nonce,
-				   sol->extranonce_len);
-		} else
+		push = ckzalloc(sizeof(*push));
+		push->generation = generation;
+		push->height = sol->t->height;
+		push->nonce = sol->nonce;
+		push->extranonce_len = sol->extranonce_len;
+		if (!ready || !sv2_encode_push_solution(push->buf, sizeof(push->buf),
+							&push->len, &ps)) {
 			LOGWARNING("JDC failed to send PushSolution for height %d",
 				   sol->t->height);
+			dealloc(push);
+		} else if (try_create_pthread(&pth, push_solution, push))
+			push = NULL;
 	}
 
 	/*
@@ -1724,11 +1774,14 @@ void sv2_jdc_solved(const struct sv2_jdc_solution *sol)
 				       &accepted, reason, sizeof(reason), debug, sizeof(debug))) {
 		LOGWARNING("JDC local block submit height %d template %"PRIu64" failed on "
 			   "the mining IPC", sol->t->height, sol->t->id);
-		return;
+	} else {
+		LOGWARNING("JDC local block submit height %d template %"PRIu64" coinbase %zu "
+			   "bytes: %s by our node %s %s", sol->t->height, sol->t->id,
+			   sol->coinbase_len, accepted ? "ACCEPTED" : "rejected", reason, debug);
 	}
-	LOGWARNING("JDC local block submit height %d template %"PRIu64" coinbase %zu "
-		   "bytes: %s by our node %s %s", sol->t->height, sol->t->id,
-		   sol->coinbase_len, accepted ? "ACCEPTED" : "rejected", reason, debug);
+	/* Its thread couldn't be created */
+	if (unlikely(push))
+		send_push(push);
 }
 
 /*

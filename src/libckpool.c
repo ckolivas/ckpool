@@ -1090,6 +1090,33 @@ int read_length_timeout(int sockd, void *buf, int len, int timeout)
 	return len;
 }
 
+/* As read_length_timeout but for writing, returning len only if all of it was
+ * written within timeout seconds. */
+int write_length_timeout(int sockd, const void *buf, int len, int timeout)
+{
+	ts_t start, now;
+	int ret, ofs = 0;
+
+	if (unlikely(len < 1 || sockd < 0))
+		return -1;
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	while (ofs < len) {
+		double left;
+
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		left = timeout - ((double)(now.tv_sec - start.tv_sec) +
+				  (now.tv_nsec - start.tv_nsec) / 1e9);
+		if (left <= 0 || wait_write_select(sockd, left) < 1)
+			return -1;
+		ret = send(sockd, buf + ofs, len - ofs, MSG_DONTWAIT | MSG_NOSIGNAL);
+		if (ret < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+			return -1;
+		if (ret > 0)
+			ofs += ret;
+	}
+	return len;
+}
+
 int read_length(int sockd, void *buf, int len)
 {
 	int ret, ofs = 0;
