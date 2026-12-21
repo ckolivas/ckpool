@@ -221,7 +221,7 @@ struct proxy_instance {
 	int refusals; /* Times in a row that upstream has refused to authorise it */
 	time_t next_try; /* When to next try connecting a userproxy */
 	bool disabled; /* Subproxy no longer to be used */
-	bool reconnect; /* We need to drop and reconnect */
+	bool reconnect; /* Upstream asked us to drop this connection and reconnect */
 	bool reconnecting; /* Testing of parent in progress */
 	int64_t recruit; /* No of recruiting requests in progress */
 	bool alive;
@@ -711,6 +711,7 @@ static bool connect_proxy(connsock_t *cs, proxy_instance_t *proxy)
 	fd = connect_socket(cs->url, cs->port);
 	wr_lock(&proxy->fdlock);
 	cs->fd = fd;
+	proxy->reconnect = false;
 	proxy->connection++;
 	wr_unlock(&proxy->fdlock);
 	if (cs->fd < 0) {
@@ -2050,6 +2051,7 @@ static bool parse_reconnect(proxy_instance_t *proxy, yyjson_val *val)
 		/* Do not store_proxy here — the recv loop still holds this
 		 * pointer. Mark dead and close; hangup path will recycle. */
 		proxy->alive = false;
+		proxy->reconnect = true;
 		send_stratifier_deadproxy(proxy->id, proxy->subid);
 		shutdown_proxy_socket(parent, proxy);
 		free(url);
@@ -5017,6 +5019,21 @@ static bool sv2_proxy_service(proxy_instance_t *proxi, connsock_t *cs)
 }
 #endif /* HAVE_SV2 */
 
+/* Parse what upstream sent along with its reply to our authorise. It's already
+ * been read from the socket, so there will be no event for it. */
+static void parse_buffered(proxy_instance_t *proxi, connsock_t *cs)
+{
+	float timeout = 0;
+
+	while (!proxi->reconnect && read_socket_line(cs, &timeout) > 0) {
+		timeout = 0;
+		if (!parse_method(proxi, cs->buf)) {
+			LOGNOTICE("Proxy %d:%d unhandled stratum message: %s",
+				  proxi->id, proxi->subid, cs->buf);
+		}
+	}
+}
+
 static bool proxy_alive(proxy_instance_t *proxi, connsock_t *cs,
 			bool pinging)
 {
@@ -5125,6 +5142,12 @@ static bool proxy_alive(proxy_instance_t *proxi, connsock_t *cs,
 		proxi->refusals = 0;
 	proxi->authorised = ret = true;
 	parent->backoff = 0;
+	parse_buffered(proxi, cs);
+	/* Its socket is already shut down */
+	if (unlikely(proxi->reconnect)) {
+		ret = false;
+		goto out;
+	}
 	if (ckpool.mindiff > 1)
 		suggest_diff(cs, proxi);
 out:
