@@ -1839,6 +1839,7 @@ static void sess_handle_frame(const uint8_t *frame, size_t flen)
 		uint8_t slen = 0;
 		size_t alen;
 		int nouts, i;
+		bool fresh;
 
 		if (!sv2_decode_allocate_mining_job_token_success(pay, plen, &ok)) {
 			LOGNOTICE("JDC bad AllocateMiningJobToken.Success");
@@ -1932,8 +1933,16 @@ static void sess_handle_frame(const uint8_t *frame, size_t flen)
 					   payaddr, account);
 			}
 		}
-		/* A token is only useful with a template to declare. */
-		queue_build(true);
+		/* A token is only useful with a template to declare. One just
+		 * built will do, so how often the JDS replaces tokens doesn't
+		 * decide how often we build. */
+		mutex_lock(&jdc_lock);
+		fresh = time(NULL) - jdc_last_build < SV2_JDC_FRESH_SECS;
+		mutex_unlock(&jdc_lock);
+		if (fresh)
+			queue_declare();
+		else
+			queue_build(true);
 		break;
 	}
 	case SV2_MSG_PROVIDE_MISSING_TRANSACTIONS:

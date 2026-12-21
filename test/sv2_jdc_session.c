@@ -38,7 +38,7 @@ static void check_missing_reply(void)
 	assert(!missing_reply_size(&t, &req, &need));
 }
 
-static int builds;
+static int builds, declares;
 
 /* Builds are counted rather than run */
 ckmsgq_t *create_ckmsgq(const char __maybe_unused *name, const void __maybe_unused *func)
@@ -50,7 +50,10 @@ bool _ckmsgq_add(ckmsgq_t __maybe_unused *ckmsgq, void *data, bool __maybe_unuse
 		 const char __maybe_unused *file, const char __maybe_unused *func,
 		 const int __maybe_unused line)
 {
-	builds++;
+	if (((struct jdc_build *)data)->declare_only)
+		declares++;
+	else
+		builds++;
 	free(data);
 	return true;
 }
@@ -104,7 +107,27 @@ static void check_token_requests(void)
 	sess.have_token = false;
 	feed(SV2_MSG_ALLOCATE_MINING_JOB_TOKEN_SUCCESS, payload, len);
 	assert(!sess.have_token);
-	assert(builds == 1);
+	assert(builds == 1 && !declares);
+	/* Tokens that follow use the template just built */
+	for (len = 0; len < 10; len++) {
+		size_t plen;
+
+		sess.token_waiting = true;
+		sess.token_request_id = ok.request_id = 10 + len;
+		assert(sv2_encode_allocate_mining_job_token_success(payload, sizeof(payload),
+								    &plen, &ok));
+		feed(SV2_MSG_ALLOCATE_MINING_JOB_TOKEN_SUCCESS, payload, plen);
+		assert(sess.have_token);
+	}
+	assert(builds == 1 && declares == 10);
+	/* Until it's no longer fresh */
+	jdc_last_build -= SV2_JDC_FRESH_SECS;
+	sess.token_waiting = true;
+	sess.token_request_id = ok.request_id;
+	assert(sv2_encode_allocate_mining_job_token_success(payload, sizeof(payload), &len, &ok));
+	feed(SV2_MSG_ALLOCATE_MINING_JOB_TOKEN_SUCCESS, payload, len);
+	assert(builds == 2 && declares == 10);
+	sess.have_token = false;
 }
 
 /* A pending declare's transactions are provided only so many times */
