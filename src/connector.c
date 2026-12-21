@@ -1069,6 +1069,14 @@ static void passthrough_sv2_recv(cdata_t *cdata, client_instance_t *client,
 	}
 	rplain = sv2_strat_handle_frame(passthrough_id, frame, len, &rlen);
 	dealloc(frame);
+	/* The passthrough may have been dropped, along with its clients, before
+	 * this added one. It's made invalid first, so if it isn't yet then its
+	 * drop is still to come. */
+	if (unlikely(__atomic_load_n(&client->invalid, __ATOMIC_ACQUIRE))) {
+		sv2_strat_drop_client(passthrough_id);
+		dealloc(rplain);
+		return;
+	}
 	if (rplain && rlen)
 		passthrough_sv2_send(cdata, passthrough_id, rplain, rlen);
 	else
