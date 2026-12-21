@@ -154,10 +154,13 @@ struct proxy_instance {
 	time_t retired;		/* When it went on the retiring list */
 
 	connsock_t cs;
-	/* In passthrough mode, held reading while cs.fd is used to send, which
-	 * another thread does, and writing to close or replace it, so it's
-	 * never sent to once its number could be another socket's */
+	/* Held reading while cs.fd is used by any thread but the one with
+	 * cs.sem, and writing to close or replace it, which only that thread
+	 * does, so its number is never used once it could be another
+	 * socket's. Others can only shut it down. */
 	rwlock_t fdlock;
+	/* Counts connections, so nothing queued for one is sent to the next */
+	int connection;
 	bool passthrough;
 	bool sv2_passthrough; /* Upstream accepts SV2 frames over passthrough */
 	bool node;
@@ -625,8 +628,9 @@ out:
 	kill_server(si);
 }
 
-/* Close a passthrough's upstream socket, which its sender may be using */
-static void close_passthrough_fd(proxy_instance_t *proxy, connsock_t *cs)
+/* Close a proxy's upstream socket, which others may be sending to. Only for
+ * the thread holding cs->sem, or once no other thread can have the proxy. */
+static void close_proxy_fd(proxy_instance_t *proxy, connsock_t *cs)
 {
 	/* Stop a send blocked on it first, which holds the lock */
 	if (cs->fd > 0)
@@ -636,24 +640,37 @@ static void close_passthrough_fd(proxy_instance_t *proxy, connsock_t *cs)
 	wr_unlock(&proxy->fdlock);
 }
 
+/* As above for one that may be in the proxy's epoll list */
+static void drop_proxy_fd(proxy_instance_t *proxy, connsock_t *cs)
+{
+	if (cs->fd > 0) {
+		epoll_ctl(proxy->epfd, EPOLL_CTL_DEL, cs->fd, NULL);
+		close_proxy_fd(proxy, cs);
+	}
+}
+
+/* Shut a proxy's socket down from any thread, for the one receiving from it
+ * to find it hung up */
+static void __maybe_unused hangup_proxy(proxy_instance_t *proxy)
+{
+	rd_lock(&proxy->fdlock);
+	if (proxy->cs.fd > 0)
+		shutdown(proxy->cs.fd, SHUT_RDWR);
+	rd_unlock(&proxy->fdlock);
+}
+
 static bool connect_proxy(connsock_t *cs, proxy_instance_t *proxy)
 {
 	int fd;
 
-	if (cs->fd > 0) {
-		epoll_ctl(proxy->epfd, EPOLL_CTL_DEL, cs->fd, NULL);
-		if (ckpool.passthrough)
-			close_passthrough_fd(proxy, cs);
-		else
-			Close(cs->fd);
-	}
+	drop_proxy_fd(proxy, cs);
+	/* Nor is anything left from the last connection part of this one */
+	empty_buffer(cs);
 	fd = connect_socket(cs->url, cs->port);
-	if (ckpool.passthrough) {
-		wr_lock(&proxy->fdlock);
-		cs->fd = fd;
-		wr_unlock(&proxy->fdlock);
-	} else
-		cs->fd = fd;
+	wr_lock(&proxy->fdlock);
+	cs->fd = fd;
+	proxy->connection++;
+	wr_unlock(&proxy->fdlock);
 	if (cs->fd < 0) {
 		LOGINFO("Failed to connect socket to %s:%s in connect_proxy",
 			cs->url, cs->port);
@@ -971,10 +988,8 @@ retry:
 	goto retry;
 
 out:
-	if (!ret && cs->fd > 0) {
-		epoll_ctl(proxi->epfd, EPOLL_CTL_DEL, cs->fd, NULL);
-		Close(cs->fd);
-	}
+	if (!ret)
+		drop_proxy_fd(proxi, cs);
 	return ret;
 }
 
@@ -1022,7 +1037,7 @@ out:
 	if (val)
 		yyjson_doc_free(val);
 	if (!ret)
-		Close(cs->fd);
+		close_proxy_fd(proxi, cs);
 	return ret;
 }
 
@@ -1067,7 +1082,7 @@ out:
 	if (val)
 		yyjson_doc_free(val);
 	if (!ret)
-		Close(cs->fd);
+		close_proxy_fd(proxi, cs);
 	return ret;
 }
 
@@ -1674,6 +1689,7 @@ static proxy_instance_t *create_subproxy(gdata_t *gdata, proxy_instance_t *proxi
 	subproxy->sv2 = proxi->sv2;
 	memcpy(subproxy->sv2_authority, proxi->sv2_authority, 32);
 #endif
+	rwlock_init(&subproxy->fdlock);
 	cksem_init(&subproxy->cs.sem);
 	cksem_post(&subproxy->cs.sem);
 	return subproxy;
@@ -1709,6 +1725,7 @@ static void __clear_retired_proxies(gdata_t *gdata)
 #ifdef HAVE_SV2
 		struct sv2_proxy *sv2p = proxy->sv2p;
 #endif
+		int connection = proxy->connection;
 
 		if (now - proxy->retired < PROXY_RETIRE_SECS)
 			continue;
@@ -1719,11 +1736,14 @@ static void __clear_retired_proxies(gdata_t *gdata)
 		dealloc(proxy->auth);
 		dealloc(proxy->pass);
 		dealloc(proxy->enonce1bin);
+		Close(proxy->cs.fd);
 		/* connsock heap fields are not covered by the pointers above */
 		dealloc(proxy->cs.buf);
 		dealloc(proxy->cs.url);
 		dealloc(proxy->cs.port);
 		memset(proxy, 0, sizeof(proxy_instance_t));
+		/* Not repeated by whatever next uses the instance */
+		proxy->connection = connection;
 #ifdef HAVE_SV2
 		/* Kept for the life of the instance, see sv2_proxy_reset() */
 		proxy->sv2p = sv2p;
@@ -1777,13 +1797,16 @@ static void send_stratifier_delproxy(const int id, const int subid)
 	send_proc(ckpool.stratifier, buf);
 }
 
-/* Close the subproxy socket if it's open and remove it from the epoll list */
-static void close_proxy_socket(proxy_instance_t *proxy, proxy_instance_t *subproxy)
+/* Shut down the subproxy socket if it's open and remove it from the epoll list,
+ * leaving it to be closed when it's reconnected or cleared for reuse */
+static void shutdown_proxy_socket(proxy_instance_t *proxy, proxy_instance_t *subproxy)
 {
+	rd_lock(&subproxy->fdlock);
 	if (subproxy->cs.fd > 0) {
 		epoll_ctl(proxy->epfd, EPOLL_CTL_DEL, subproxy->cs.fd, NULL);
-		Close(subproxy->cs.fd);
+		shutdown(subproxy->cs.fd, SHUT_RDWR);
 	}
+	rd_unlock(&subproxy->fdlock);
 }
 
 /* Remove the subproxy from the proxi list and put it on the dead list.
@@ -1800,7 +1823,7 @@ static void disable_subproxy(gdata_t *gdata, proxy_instance_t *proxi, proxy_inst
 	subproxy->alive = false;
 	subid = subproxy->subid;
 	send_stratifier_deadproxy(subproxy->id, subid);
-	close_proxy_socket(proxi, subproxy);
+	shutdown_proxy_socket(proxi, subproxy);
 	if (parent_proxy(subproxy))
 		return;
 
@@ -1962,7 +1985,7 @@ static bool parse_reconnect(proxy_instance_t *proxy, yyjson_val *val)
 		 * pointer. Mark dead and close; hangup path will recycle. */
 		proxy->alive = false;
 		send_stratifier_deadproxy(proxy->id, proxy->subid);
-		close_proxy_socket(parent, proxy);
+		shutdown_proxy_socket(parent, proxy);
 		free(url);
 		goto out;
 	}
@@ -2292,10 +2315,7 @@ static bool auth_stratum(connsock_t *cs, proxy_instance_t *proxi)
 	if (!ret) {
 		LOGNOTICE("Proxy %d:%d %s failed to send message in auth_stratum",
 			  proxi->id, proxi->subid, proxi->url);
-		if (cs->fd > 0) {
-			epoll_ctl(proxi->epfd, EPOLL_CTL_DEL, cs->fd, NULL);
-			Close(cs->fd);
-		}
+		drop_proxy_fd(proxi, cs);
 		goto out;
 	}
 
@@ -2667,6 +2687,7 @@ struct cs_msg {
 	cs_msg_t *prev;
 	proxy_instance_t *proxy;
 	char *buf;
+	int connection; /* The proxy's it's for */
 	int size;
 	int len;
 	int ofs;
@@ -2688,22 +2709,26 @@ static void send_json_msgq(gdata_t *gdata, cs_msg_t **csmsgq)
 		if (proxy->sending  && proxy->sending != csmsg)
 			continue;
 		while (csmsg->len > 0) {
-			int fd;
+			int err;
 
-			if (unlikely(!proxy->alive)) {
+			rd_lock(&proxy->fdlock);
+			if (unlikely(!proxy->alive || proxy->connection != csmsg->connection)) {
+				rd_unlock(&proxy->fdlock);
 				LOGDEBUG("Dropping send message to dead proxy %d:%d in send_json_msgq",
 					 proxy->id, proxy->subid);
 				csmsg->len = 0;
 				break;
 			}
 			proxy->sending = csmsg;
-			fd = proxy->cs.fd;
-			ret = send(fd, csmsg->buf + csmsg->ofs, csmsg->len, MSG_DONTWAIT);
+			ret = send(proxy->cs.fd, csmsg->buf + csmsg->ofs, csmsg->len,
+				   MSG_DONTWAIT);
+			err = errno;
+			rd_unlock(&proxy->fdlock);
 			if (ret < 1) {
 				if (!ret)
 					break;
 				ret = 0;
-				if (errno == EAGAIN || errno == EWOULDBLOCK)
+				if (err == EAGAIN || err == EWOULDBLOCK)
 					break;
 				csmsg->len = 0;
 				LOGNOTICE("Proxy %d:%d %s failed to send msg in send_json_msgq, dropping",
@@ -2762,6 +2787,7 @@ static void add_yyjson_msgq(cs_msg_t **csmsgq, proxy_instance_t *proxy, yyjson_m
 	}
 	csmsg->size = csmsg->len = len;
 	csmsg->proxy = proxy;
+	csmsg->connection = proxy->connection;
 	proxy->send_bytes += len;
 	DL_APPEND(*csmsgq, csmsg);
 }
@@ -3013,10 +3039,7 @@ static void suggest_diff(connsock_t *cs, proxy_instance_t *proxy)
 	if (!ret) {
 		LOGNOTICE("Proxy %d:%d %s failed to send message in suggest_diff",
 			  proxy->id, proxy->subid, proxy->url);
-		if (cs->fd > 0) {
-			epoll_ctl(proxy->epfd, EPOLL_CTL_DEL, cs->fd, NULL);
-			Close(cs->fd);
-		}
+		drop_proxy_fd(proxy, cs);
 	}
 	/* We don't care about the response here. It can get filtered out later
 	 * if it fails upstream. */
@@ -3349,8 +3372,12 @@ static bool sv2_proxy_send(proxy_instance_t *proxi, connsock_t *cs, uint8_t msg_
 		goto out;
 	mutex_lock(&sp->send_lock);
 	/* Rechecked under the lock a reset tears the session down under */
-	if (sp->noise && sv2_noise_encrypt_frame(sp->noise, frame, flen, &ct, &ctlen))
-		ret = write_socket(cs->fd, ct, ctlen) == (int)ctlen;
+	if (sp->noise && sv2_noise_encrypt_frame(sp->noise, frame, flen, &ct, &ctlen)) {
+		rd_lock(&proxi->fdlock);
+		if (likely(cs->fd > 0))
+			ret = write_socket(cs->fd, ct, ctlen) == (int)ctlen;
+		rd_unlock(&proxi->fdlock);
+	}
 	mutex_unlock(&sp->send_lock);
 out:
 	dealloc(frame);
@@ -4415,7 +4442,7 @@ static void sv2_proxy_submit_share(proxy_instance_t *proxi, yyjson_mut_val *val,
 	if (!sv2_proxy_track_share(sp, seq, job_diff, client_id, time(NULL))) {
 		mutex_unlock(&sp->send_lock);
 		LOGWARNING("SV2 proxy %d share response limit reached, reconnecting", proxi->id);
-		shutdown(proxi->cs.fd, SHUT_RDWR);
+		hangup_proxy(proxi);
 		return;
 	}
 	mutex_unlock(&sp->send_lock);
@@ -4426,7 +4453,7 @@ static void sv2_proxy_submit_share(proxy_instance_t *proxi, yyjson_mut_val *val,
 		mutex_lock(&sp->send_lock);
 		sv2_proxy_reject_share(sp, seq, &ignored, time(NULL));
 		mutex_unlock(&sp->send_lock);
-		shutdown(proxi->cs.fd, SHUT_RDWR);
+		hangup_proxy(proxi);
 		LOGNOTICE("SV2 proxy %d failed to send share seq %u", proxi->id, seq);
 		return;
 	}
@@ -5040,8 +5067,7 @@ static bool proxy_alive(proxy_instance_t *proxi, connsock_t *cs,
 out:
 	if (!ret) {
 		send_stratifier_deadproxy(proxi->id, proxi->subid);
-		/* Close and invalidate the file handle */
-		Close(cs->fd);
+		drop_proxy_fd(proxi, cs);
 	}
 	proxi->alive = ret;
 	cksem_post(&cs->sem);
@@ -5223,7 +5249,7 @@ static void *passthrough_recv(void *arg)
 			LOGWARNING("Passthrough %d:%s failed to read_socket_line in passthrough_recv, attempting reconnect",
 				   proxi->id, proxi->url);
 			alive = proxi->alive = false;
-			close_passthrough_fd(proxi, cs);
+			close_proxy_fd(proxi, cs);
 			reconnect_generator();
 		} else /* No messages during timeout */
 			LOGDEBUG("Passthrough %d:%s no messages received", proxi->id, proxi->url);
@@ -5340,7 +5366,14 @@ static void *proxy_recv(void *arg)
 			if (proxi->sv2)
 				etimeout = 90000;
 #endif
-			ret = epoll_wait(epfd, &event, 1, etimeout);
+			/* Look regularly for another thread having shut the
+			 * parent down, which there's no event for */
+			do {
+				ret = epoll_wait(epfd, &event, 1, 1000);
+				etimeout -= 1000;
+			} while (!ret && etimeout > 0 && proxi->alive);
+			if (!ret && !proxi->alive)
+				continue;
 		}
 		if (likely(ret > 0)) {
 			subproxy = event.data.ptr;
@@ -5803,6 +5836,7 @@ static proxy_instance_t *__add_userproxy(gdata_t *gdata, const int id,
 	proxy->baseurl = strdup(url);
 	proxy->auth = auth;
 	proxy->pass = pass;
+	rwlock_init(&proxy->fdlock);
 	cksem_init(&proxy->cs.sem);
 	cksem_post(&proxy->cs.sem);
 	HASH_ADD_INT(gdata->proxies, id, proxy);
@@ -5911,7 +5945,7 @@ static void delete_proxy(gdata_t *gdata, proxy_instance_t *proxy)
 	 * global, has a zeroed pth_precv that must not be cancelled. */
 	if (proxy->pth_precv)
 		pthread_cancel(proxy->pth_precv);
-	close_proxy_socket(proxy, proxy);
+	shutdown_proxy_socket(proxy, proxy);
 	mutex_unlock(&gdata->lock);
 
 	/* Recycle all its subproxies */
@@ -5923,7 +5957,7 @@ static void delete_proxy(gdata_t *gdata, proxy_instance_t *proxy)
 		mutex_unlock(&proxy->proxy_lock);
 
 		if (subproxy) {
-			close_proxy_socket(proxy, subproxy);
+			shutdown_proxy_socket(proxy, subproxy);
 			send_stratifier_delproxy(subproxy->id, subproxy->subid);
 			if (proxy != subproxy)
 				store_proxy(gdata, subproxy);
