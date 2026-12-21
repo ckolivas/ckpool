@@ -178,7 +178,6 @@ struct proxy_instance {
 	char *pass;
 
 	char *enonce1;
-	char *enonce1bin;
 	int nonce1len;
 	int nonce2len;
 
@@ -265,6 +264,13 @@ struct proxy_instance {
 #endif
 };
 
+struct old_string {
+	struct old_string *next;
+	struct old_string *prev;
+	time_t replaced;
+	char *str;
+};
+
 /* Private data for the generator */
 struct generator_data {
 	mutex_t lock; /* Lock protecting linked lists */
@@ -273,6 +279,8 @@ struct generator_data {
 	/* Disabled proxies other threads may still have, until they're
 	 * old enough to clear and put on dead_proxies to reuse */
 	proxy_instance_t *retiring_proxies;
+	/* Strings of proxies since replaced, freed after as long */
+	struct old_string *old_strings;
 	int proxies_generated;
 	int subproxies_generated;
 
@@ -631,6 +639,37 @@ out:
 	kill_server(si);
 }
 
+/* Seconds a disabled proxy is kept intact before being cleared for reuse, far
+ * longer than any thread that found it before it was disabled holds it */
+#define PROXY_RETIRE_SECS	60
+
+/* Replace a string of a proxy that other threads read without a lock, keeping
+ * the old one for as long as they could still be using it. Takes over str. */
+static void replace_proxy_string(char **dst, char *str)
+{
+	struct old_string *old, *tmp;
+	gdata_t *gdata = ckpool.gdata;
+	time_t now = time(NULL);
+
+	mutex_lock(&gdata->lock);
+	DL_FOREACH_SAFE(gdata->old_strings, old, tmp) {
+		/* Oldest first */
+		if (now - old->replaced < PROXY_RETIRE_SECS)
+			break;
+		DL_DELETE(gdata->old_strings, old);
+		free(old->str);
+		free(old);
+	}
+	if (*dst) {
+		old = ckzalloc(sizeof(*old));
+		old->str = *dst;
+		old->replaced = now;
+		DL_APPEND(gdata->old_strings, old);
+	}
+	__atomic_store_n(dst, str, __ATOMIC_RELEASE);
+	mutex_unlock(&gdata->lock);
+}
+
 /* Close a proxy's upstream socket, which others may be sending to. Only for
  * the thread holding cs->sem, or once no other thread can have the proxy. */
 static void close_proxy_fd(proxy_instance_t *proxy, connsock_t *cs)
@@ -802,7 +841,7 @@ static bool parse_subscribe(connsock_t *cs, proxy_instance_t *proxi)
 	bool parsed, ret = false;
 	int retries = 0, size;
 	const char *string;
-	char *buf, *old;
+	char *buf;
 
 retry:
 	parsed = true;
@@ -863,18 +902,12 @@ retry:
 		LOGWARNING("Invalid enonce1 %s in parse_subscribe", string);
 		goto out;
 	}
-	old = proxi->enonce1;
-	proxi->enonce1 = strdup(string);
-	free(old);
+	replace_proxy_string(&proxi->enonce1, strdup(string));
 	proxi->nonce1len = strlen(proxi->enonce1) / 2;
 	if (proxi->nonce1len > 15) {
 		LOGWARNING("Nonce1 too long at %d", proxi->nonce1len);
 		goto out;
 	}
-	old = proxi->enonce1bin;
-	proxi->enonce1bin = ckalloc(proxi->nonce1len);
-	free(old);
-	hex2bin(proxi->enonce1bin, proxi->enonce1, proxi->nonce1len);
 	tmp = yyjson_arr_get(res_val, 2);
 	if (!tmp || !yyjson_is_int(tmp)) {
 		LOGWARNING("Failed to parse nonce2len in parse_subscribe");
@@ -1746,10 +1779,6 @@ static proxy_instance_t *__subproxy_by_id(proxy_instance_t *proxy, const int sub
 	return subproxy;
 }
 
-/* Seconds a disabled proxy is kept intact before being cleared for reuse, far
- * longer than any thread that found it before it was disabled holds it */
-#define PROXY_RETIRE_SECS	60
-
 /* Caller holds gdata->lock. Clear proxies retired long enough ago that no
  * thread still has them, and put them on the dead list to reuse. */
 static void __clear_retired_proxies(gdata_t *gdata)
@@ -1771,7 +1800,6 @@ static void __clear_retired_proxies(gdata_t *gdata)
 		dealloc(proxy->baseurl);
 		dealloc(proxy->auth);
 		dealloc(proxy->pass);
-		dealloc(proxy->enonce1bin);
 		Close(proxy->cs.fd);
 		if (proxy->own_epfd)
 			Close(proxy->epfd);
@@ -2032,12 +2060,9 @@ static bool parse_reconnect(proxy_instance_t *proxy, yyjson_val *val)
 	proxy->reconnect = true;
 	LOGWARNING("Proxy %d:%s reconnect issue to %s, dropping existing connection",
 		   proxy->id, proxy->url, url);
-	if (!sameurl) {
-		char *oldurl = proxy->url;
-
-		proxy->url = url;
-		free(oldurl);
-	} else
+	if (!sameurl)
+		replace_proxy_string(&proxy->url, url);
+	else
 		free(url);
 out:
 	return ret;
@@ -3770,10 +3795,7 @@ static bool sv2_proxy_open(proxy_instance_t *proxi, connsock_t *cs)
 				/* enonce1const stays empty; the pad is folded into
 				 * coinb1 (see NewExtendedMiningJob) so the stratifier
 				 * only ever sees en1var (≤8) in its fixed buffers. */
-				dealloc(proxi->enonce1);
-				dealloc(proxi->enonce1bin);
-				proxi->enonce1 = strdup("");
-				proxi->enonce1bin = ckzalloc(1);
+				replace_proxy_string(&proxi->enonce1, strdup(""));
 				proxi->nonce1len = 0;
 				proxi->nonce2len = en1 + en2;
 				if (en1 > 0 && en1 < 8)
