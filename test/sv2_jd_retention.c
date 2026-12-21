@@ -852,6 +852,17 @@ static void check_provide_missing(void)
 	ckpool.btcsolo = false;
 }
 
+static void check_block_version(void)
+{
+	/* The usual versions, and with any rolled bits */
+	assert(valid_block_version(4) && valid_block_version(0x20000000));
+	assert(valid_block_version(0x20000000 | SV2_BIP323_VERSION_MASK));
+	/* Too low, negative, or only high enough by bits that can be rolled */
+	assert(!valid_block_version(0) && !valid_block_version(3));
+	assert(!valid_block_version(0x80000004) && !valid_block_version(0xffffffff));
+	assert(!valid_block_version(SV2_BIP323_VERSION_MASK));
+}
+
 int main(void)
 {
 	struct sv2_jd_token *first, *latest, *other, *t, *tmp;
@@ -980,6 +991,7 @@ int main(void)
 	check_source_shares();
 	check_shared_validation();
 	check_token_lists();
+	check_block_version();
 	{
 		struct sv2_jd_client c = {0};
 		struct sv2_setup_connection sc = {0};

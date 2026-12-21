@@ -2975,6 +2975,14 @@ static bool defer_allocate(struct sv2_jd_client *c, const uint8_t *payload, uint
 	return true;
 }
 
+/* Blocks must be at least version 4, whichever of the bits that can be rolled
+ * a miner changes. A custom job's version only differs from its declare's in
+ * those. */
+static bool valid_block_version(uint32_t version)
+{
+	return (int32_t)(version & ~SV2_BIP323_VERSION_MASK) >= 4;
+}
+
 static uint8_t *handle_declare(struct sv2_jd_client *c, const uint8_t *payload,
 			       uint32_t len, size_t *replylen)
 {
@@ -3007,6 +3015,12 @@ static uint8_t *handle_declare(struct sv2_jd_client *c, const uint8_t *payload,
 	if (decl.wtxid_count > SV2_MAX_JD_TXNS) {
 		sv2_declare_mining_job_free(&decl);
 		return error_declare(req_id, "too-many-transactions", replylen);
+	}
+	if (!valid_block_version(decl.version)) {
+		LOGNOTICE("SV2 JD DeclareMiningJob invalid version %08x client %"PRId64" req=%u",
+			  decl.version, c->client_id, req_id);
+		sv2_declare_mining_job_free(&decl);
+		return error_declare(req_id, "invalid-template", replylen);
 	}
 
 	/* Per-client declare rate limit */
