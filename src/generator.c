@@ -1365,7 +1365,11 @@ static void age_notifies(gdata_t *gdata, const time_t now)
 	clear_notifies(dead);
 }
 
-static bool parse_notify(proxy_instance_t *proxi, yyjson_val *val)
+/* The longest mining.notify accepted, as up to MAX_WORKBASES are kept for each
+ * connection. Longer than any whose coinbase the stratifier would take. */
+#define MAX_NOTIFY_LEN	(64 * 1024)
+
+static bool parse_notify(proxy_instance_t *proxi, yyjson_val *val, const size_t len)
 {
 	const char *prev_hash, *bbversion, *nbit, *ntime, *string;
 	yyjson_mut_doc *job_id = NULL;
@@ -1377,6 +1381,11 @@ static bool parse_notify(proxy_instance_t *proxi, yyjson_val *val)
 	yyjson_val *arr, *jid;
 	int merkles, i;
 
+	if (unlikely(len > MAX_NOTIFY_LEN)) {
+		LOGWARNING("Proxy %d:%d received notify of %zu bytes, exceeding max of %d",
+			   proxi->id, proxi->subid, len, MAX_NOTIFY_LEN);
+		goto out;
+	}
 	arr = yyjson_arr_get(val, 4);
 	if (!arr || !yyjson_is_arr(arr))
 		goto out;
@@ -1389,7 +1398,7 @@ static bool parse_notify(proxy_instance_t *proxi, yyjson_val *val)
 		goto out;
 	}
 	jid = yyjson_arr_get(val, 0);
-	if (jid) {
+	if (jid && !yyjson_is_ctn(jid)) {
 		job_id = yyjson_mut_doc_new(&ckyyalc);
 		yyjson_mut_doc_set_root(job_id, yyjson_val_mut_copy(job_id, jid));
 	}
@@ -2220,7 +2229,7 @@ static bool parse_method(proxy_instance_t *proxi, const char *msg)
 
 	LOGDEBUG("Proxy %d:%d received method %s", proxi->id, proxi->subid, buf);
 	if (cmdmatch(buf, "mining.notify")) {
-		ret = parse_notify(proxi, params);
+		ret = parse_notify(proxi, params, strlen(msg));
 		goto out;
 	}
 
