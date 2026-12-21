@@ -491,6 +491,7 @@ static inline void yyjson_obj_strdup(char **buf, yyjson_val *val, const char *ke
 }
 
 void rename_proc(const char *name);
+bool try_create_pthread(pthread_t *thread, void *(*start_routine)(void *), void *arg);
 void create_pthread(pthread_t *thread, void *(*start_routine)(void *), void *arg);
 void join_pthread(pthread_t thread);
 bool ck_completion_timeout(void *fn, void *fnarg, int timeout);

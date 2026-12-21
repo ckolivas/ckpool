@@ -208,6 +208,10 @@ struct proxy_instance {
 	bool version_warned; /* Logged a share it cannot take */
 
 	bool global;	/* Part of the global list of proxies */
+	bool automatic; /* Added for a user that logged in from address */
+	char address[INET6_ADDRSTRLEN];
+	int refusals; /* Times in a row that upstream has refused to authorise it */
+	time_t next_try; /* When to next try connecting a userproxy */
 	bool disabled; /* Subproxy no longer to be used */
 	bool reconnect; /* We need to drop and reconnect */
 	bool reconnecting; /* Testing of parent in progress */
@@ -264,6 +268,7 @@ struct generator_data {
 
 	int64_t proxy_notify_id;	// Globally increasing notify id
 	pthread_t pth_uprecv;	// User proxy receive thread
+	ckmsgq_t *upconns;	// User proxies to connect
 	pthread_t pth_psend;	// Combined proxy send thread
 
 	mutex_t psend_lock;	// Lock associated with conditional below
@@ -4981,10 +4986,14 @@ static bool proxy_alive(proxy_instance_t *proxi, connsock_t *cs,
 				   cs->url, cs->port, proxi->auth);
 		}
 		parent->auth_status = STATUS_FAIL;
+		if (proxi == parent)
+			proxi->refusals++;
 		proxy_backoff(parent);
 		goto out;
 	}
 	parent->auth_status = STATUS_SUCCESS;
+	if (proxi == parent)
+		proxi->refusals = 0;
 	proxi->authorised = ret = true;
 	parent->backoff = 0;
 	if (ckpool.mindiff > 1)
@@ -5020,13 +5029,18 @@ static void *proxy_recruit(void *arg)
 {
 	proxy_instance_t *proxy, *parent = (proxy_instance_t *)arg;
 	gdata_t *gdata = ckpool.gdata;
+	const int id = parent->id;
 	bool recruit, alive;
 
 	pthread_detach(pthread_self());
 
 	/* We do this in a separate thread so it's okay to sleep here */
-	if (parent->backoff)
+	if (parent->backoff) {
 		sleep(parent->backoff);
+		/* Deleted in the meantime */
+		if (proxy_by_id(gdata, id) != parent)
+			return NULL;
+	}
 
 retry:
 	recruit = false;
@@ -5063,8 +5077,13 @@ static void recruit_subproxies(proxy_instance_t *proxi, const int recruits)
 		proxi->recruit = recruits;
 	mutex_unlock(&proxi->proxy_lock);
 
-	if (recruit)
-		create_pthread(&pth, proxy_recruit, proxi);
+	if (recruit && unlikely(!try_create_pthread(&pth, proxy_recruit, proxi))) {
+		LOGWARNING("Failed to create thread to recruit subproxies of proxy %d", proxi->id);
+		/* Reset so the next request will try again */
+		mutex_lock(&proxi->proxy_lock);
+		proxi->recruit = 0;
+		mutex_unlock(&proxi->proxy_lock);
+	}
 }
 
 /* Queue up to the requested amount */
@@ -5400,11 +5419,100 @@ static void *proxy_recv(void *arg)
 	return NULL;
 }
 
+/* Threads connecting userproxies */
+#define USERPROXY_CONNECTORS	16
+
+/* A userproxy added for a user is removed if upstream refuses it this many
+ * times without ever having authorised it, trying this many seconds apart. */
+#define USERPROXY_REFUSALS	5
+#define USERPROXY_REFUSED_SECS	60
+
+/* Whether this is the proxy to use for the user it authorises as, even if it
+ * isn't alive now. One that upstream refuses may have the wrong password. */
+static bool proxy_settled(const proxy_instance_t *proxy)
+{
+	return !proxy->automatic || (proxy->authorised && !proxy->refusals);
+}
+
+/* Whether a user's proxy that isn't settled is no longer needed as they have
+ * another that is. */
+static bool userproxy_replaced(gdata_t *gdata, const proxy_instance_t *proxy)
+{
+	proxy_instance_t *other, *tmp;
+	bool ret = false;
+
+	if (proxy_settled(proxy))
+		return false;
+
+	mutex_lock(&gdata->lock);
+	HASH_ITER(hh, gdata->proxies, other, tmp) {
+		if (other != proxy && proxy_settled(other) && !strcmp(other->auth, proxy->auth)) {
+			ret = true;
+			break;
+		}
+	}
+	mutex_unlock(&gdata->lock);
+
+	return ret;
+}
+
+static void delete_proxy(gdata_t *gdata, proxy_instance_t *proxy);
+
+/* Try to connect one userproxy, given by id as it may since be deleted */
+static void userproxy_connect(int *idp)
+{
+	gdata_t *gdata = ckpool.gdata;
+	proxy_instance_t *proxy = proxy_by_id(gdata, *idp);
+
+	free(idp);
+	if (unlikely(!proxy))
+		return;
+	if (userproxy_replaced(gdata, proxy)) {
+		LOGNOTICE("Removing replaced proxy %d of user %s", proxy->id, proxy->auth);
+		delete_proxy(gdata, proxy);
+		return;
+	}
+	if (proxy_alive(proxy, &proxy->cs, true))
+		proxy->next_try = 0;
+	else if (proxy->automatic && !proxy->authorised && proxy->refusals >= USERPROXY_REFUSALS) {
+		LOGNOTICE("Removing proxy %d of user %s not authorised upstream",
+			  proxy->id, proxy->auth);
+		delete_proxy(gdata, proxy);
+		return;
+	} else {
+		proxy->next_try = time(NULL) + (proxy->refusals ? USERPROXY_REFUSED_SECS :
+						MAX(proxy->backoff, 5));
+	}
+	proxy->reconnecting = false;
+}
+
+/* Queue any userproxies due to be connected */
+static void connect_userproxies(gdata_t *gdata, const int epfd, const time_t now)
+{
+	proxy_instance_t *proxy, *tmp;
+
+	mutex_lock(&gdata->lock);
+	HASH_ITER(hh, gdata->proxies, proxy, tmp) {
+		int *id;
+
+		if (proxy->global || proxy->alive || proxy->disabled || proxy->reconnecting ||
+		    now < proxy->next_try)
+			continue;
+		proxy->epfd = epfd;
+		proxy->reconnecting = true;
+		id = ckalloc(sizeof(int));
+		*id = proxy->id;
+		ckmsgq_add(gdata->upconns, id);
+	}
+	mutex_unlock(&gdata->lock);
+}
+
 /* Thread that handles all received messages from user proxies */
 static void *userproxy_recv(void __maybe_unused *arg)
 {
 	gdata_t *gdata = ckpool.gdata;
 	struct epoll_event event;
+	time_t checked = 0;
 	int epfd;
 
 	rename_proc("uproxyrecv");
@@ -5417,26 +5525,23 @@ static void *userproxy_recv(void __maybe_unused *arg)
 	}
 
 	while (42) {
-		proxy_instance_t *proxy, *tmpproxy;
 		bool message = false, hup = false;
+		proxy_instance_t *proxy;
 		share_msg_t *share, *tmpshare;
 		connsock_t *cs;
 		float timeout;
 		time_t now;
 		int ret;
 
-		mutex_lock(&gdata->lock);
-		HASH_ITER(hh, gdata->proxies, proxy, tmpproxy) {
-			if (!proxy->global && !proxy->alive) {
-				proxy->epfd = epfd;
-				reconnect_proxy(proxy);
-			}
+		now = time(NULL);
+		if (now != checked) {
+			checked = now;
+			connect_userproxies(gdata, epfd, now);
 		}
-		mutex_unlock(&gdata->lock);
 
 		ret = epoll_wait(epfd, &event, 1, 1000);
 		if (ret < 1) {
-			if (likely(!ret))
+			if (likely(!ret || errno == EINTR))
 				continue;
 			LOGEMERG("Failed to epoll_wait in userproxy_recv");
 			break;
@@ -5665,7 +5770,8 @@ static proxy_instance_t *__add_userproxy(gdata_t *gdata, const int id,
 	return proxy;
 }
 
-static void add_userproxy(gdata_t *gdata, const int userid,
+/* Add a proxy for a user that logged in from address */
+static void add_userproxy(gdata_t *gdata, const int userid, const char *address,
 			  const char *url, const char *auth, const char *pass)
 {
 	proxy_instance_t *proxy;
@@ -5677,6 +5783,9 @@ static void add_userproxy(gdata_t *gdata, const int userid,
 	mutex_lock(&gdata->lock);
 	id = ckpool.proxies++;
 	proxy = __add_userproxy(gdata, id, userid, newurl, newauth, newpass);
+	/* Set before anything else can see it */
+	proxy->automatic = true;
+	snprintf(proxy->address, sizeof(proxy->address), "%s", address);
 	mutex_unlock(&gdata->lock);
 
 	LOGWARNING("Adding non global user %s, %d proxy %d:%s", auth, userid, id, url);
@@ -5751,7 +5860,14 @@ static void delete_proxy(gdata_t *gdata, proxy_instance_t *proxy)
 
 	/* Remove the proxy from the master list first */
 	mutex_lock(&gdata->lock);
+	HASH_FIND_INT(gdata->proxies, &proxy->id, subproxy);
+	if (unlikely(subproxy != proxy)) {
+		/* Another thread already has */
+		mutex_unlock(&gdata->lock);
+		return;
+	}
 	HASH_DEL(gdata->proxies, proxy);
+	proxy->disabled = true;
 	/* Disable all its threads. A userproxy added without one, being non
 	 * global, has a zeroed pth_precv that must not be cancelled. */
 	if (proxy->pth_precv)
@@ -5838,8 +5954,10 @@ static void parse_ableproxy(gdata_t *gdata, const int sockd, const char *buf, bo
 		/* Set disabled bool here in case this is a parent proxy */
 		proxy->disabled = true;
 		disable_subproxy(gdata, proxy, proxy);
-	} else
+	} else if (proxy->global)
 		reconnect_proxy(proxy);
+	else
+		proxy->next_try = 0;
 out:
 	if (val)
 		yyjson_doc_free(val);
@@ -6084,17 +6202,24 @@ static void send_subproxystats(gdata_t *gdata, const int sockd)
 	send_api_yyresponse(doc, sockd);
 }
 
+/* The most proxies to add for users: in total, for those from one address, and
+ * the most from one address that can be waiting to try again after upstream
+ * refused them. Users without one mine on the global proxies. */
+#define USERPROXY_MAX		4096
+#define USERPROXY_MAX_ADDRESS	128
+#define USERPROXY_MAX_REFUSED	8
+
 static void parse_globaluser(gdata_t *gdata, const char *buf)
 {
-	int userid = -1, proxyid = -1, ofs = 0;
-	char *url, *username, *pass;
+	int userid = -1, proxyid = -1, ofs = 0, total = 0, from = 0, refused = 0;
+	char *url, *address, *username, *pass, source[INET6_ADDRSTRLEN];
 	proxy_instance_t *proxy, *tmp;
 	int64_t clientid = -1;
 	bool found = false;
 
-	/* The user and password are the rest of it verbatim, split at the
-	 * first comma, which a username can't contain, as either can contain
-	 * spaces that a %s would stop at */
+	/* The address, user and password are the rest of it verbatim, split
+	 * at the first two commas, which an address and a username can't
+	 * contain, as the others can contain spaces that a %s would stop at */
 	if (sscanf(buf, "%d:%d:%"PRId64":%n", &proxyid, &userid, &clientid, &ofs) != 3 ||
 	    !ofs || unlikely(clientid < 0 || userid < 0 || proxyid < 0)) {
 		/* Not the command, which has a password */
@@ -6102,6 +6227,7 @@ static void parse_globaluser(gdata_t *gdata, const char *buf)
 		return;
 	}
 	pass = strdupa(buf + ofs);
+	address = strsep(&pass, ",");
 	username = strsep(&pass, ",");
 	if (unlikely(!username || !*username || !pass)) {
 		LOGWARNING("Failed to parse_globaluser username for user %d", userid);
@@ -6116,19 +6242,37 @@ static void parse_globaluser(gdata_t *gdata, const char *buf)
 		return;
 	}
 
+	address_source(source, address);
+
 	mutex_lock(&gdata->lock);
 	url = ckpool.proxyurl[proxyid];
 	HASH_ITER(hh, gdata->proxies, proxy, tmp) {
-		if (!strcmp(proxy->auth, username)) {
+		/* Another password may be the right one until one is */
+		if (!strcmp(proxy->auth, username) &&
+		    (proxy_settled(proxy) || !strcmp(proxy->pass, pass))) {
 			found = true;
 			break;
 		}
+		if (!proxy->automatic)
+			continue;
+		total++;
+		if (strcmp(proxy->address, source))
+			continue;
+		from++;
+		if (proxy->refusals && !proxy->authorised)
+			refused++;
 	}
 	mutex_unlock(&gdata->lock);
 
 	if (found)
 		return;
-	add_userproxy(gdata, userid, url, username, pass);
+	if (unlikely(total >= USERPROXY_MAX || from >= USERPROXY_MAX_ADDRESS ||
+		     refused >= USERPROXY_MAX_REFUSED)) {
+		LOGNOTICE("Not adding proxy for user %s from %s with %d proxies, %d from there, %d refused",
+			  username, source, total, from, refused);
+		return;
+	}
+	add_userproxy(gdata, userid, source, url, username, pass);
 }
 
 static void proxy_loop(proc_instance_t *pi)
@@ -6420,6 +6564,8 @@ static void proxy_mode(proc_instance_t *pi)
 
 	/* One userproxy receiver and one proxy sender serve every proxy */
 	if (!ckpool.passthrough) {
+		gdata->upconns = create_ckmsgqs("upconn", &userproxy_connect,
+						ckpool.userproxy ? USERPROXY_CONNECTORS : 1);
 		create_pthread(&gdata->pth_uprecv, userproxy_recv, NULL);
 		create_pthread(&gdata->pth_psend, proxy_send, NULL);
 	}

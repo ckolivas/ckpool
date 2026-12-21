@@ -71,7 +71,8 @@ void rename_proc(const char *name)
  * but not every libc's, such as musl's 128KiB, so never give them less */
 #define MIN_THREAD_STACK	(8 << 20)
 
-void create_pthread(pthread_t *thread, void *(*start_routine)(void *), void *arg)
+/* For threads that can be done without, or tried again later */
+bool try_create_pthread(pthread_t *thread, void *(*start_routine)(void *), void *arg)
 {
 	pthread_attr_t attr;
 	size_t stacksize = 0;
@@ -82,7 +83,12 @@ void create_pthread(pthread_t *thread, void *(*start_routine)(void *), void *arg
 		pthread_attr_setstacksize(&attr, MIN_THREAD_STACK);
 	ret = pthread_create(thread, &attr, start_routine, arg);
 	pthread_attr_destroy(&attr);
-	if (unlikely(ret))
+	return !ret;
+}
+
+void create_pthread(pthread_t *thread, void *(*start_routine)(void *), void *arg)
+{
+	if (unlikely(!try_create_pthread(thread, start_routine, arg)))
 		quit(1, "Failed to pthread_create");
 }
 

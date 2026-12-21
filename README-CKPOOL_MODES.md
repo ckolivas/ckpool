@@ -64,8 +64,9 @@ of failover pools to connect to in order as specified in the configuration file.
 All usernames are presumed to be valid and are collated for local statistics,
 and their hashes are contributed to the upstream pool according to their
 username. If their username is invalid with the upstream pool, their hashes are
-contributed according to that specified in the proxy `"auth"` subfield. Other
-config parameters are as per proxy mode.
+contributed according to that specified in the proxy `"auth"` subfield. The same
+applies to any users beyond the first 128 from one address, or 4096 in total.
+Other config parameters are as per proxy mode.
 
 Mandatory config fields:
 

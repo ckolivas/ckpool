@@ -6738,7 +6738,7 @@ static void check_global_user(user_instance_t *user, stratum_instance_t *client)
 {
 	sdata_t *sdata = ckpool.sdata;
 	proxy_t *proxy = best_proxy(sdata);
-	char buf[256];
+	char buf[512];
 	int proxyid;
 
 	/* All global proxies may be dead during an upstream outage */
@@ -6748,8 +6748,8 @@ static void check_global_user(user_instance_t *user, stratum_instance_t *client)
 		return;
 	}
 	proxyid = proxy->id;
-	sprintf(buf, "globaluser=%d:%d:%"PRId64":%s,%s", proxyid, user->id, client->id,
-		user->username, client->password);
+	snprintf(buf, sizeof(buf), "globaluser=%d:%d:%"PRId64":%s,%s,%s", proxyid, user->id,
+		 client->id, client->address, user->username, client->password);
 	send_proc(ckpool.generator,buf);
 }
 
