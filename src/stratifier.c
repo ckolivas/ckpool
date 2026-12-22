@@ -2902,6 +2902,15 @@ static void trim_workers(sdata_t *sdata, user_instance_t *user)
 	worker_instance_t *worker, *tmp;
 	int excess, trimmed = 0, pass;
 
+	/* Rarely any. The table goes with the last worker, so even its count
+	 * can't be read without the lock. */
+	ck_rlock(&sdata->instance_lock);
+	excess = (int)HASH_COUNT(user->worker_hash) - USER_MAX_WORKERS;
+	ck_runlock(&sdata->instance_lock);
+
+	if (likely(excess <= 0))
+		return;
+
 	ck_wlock(&sdata->instance_lock);
 	excess = (int)HASH_COUNT(user->worker_hash) - USER_MAX_WORKERS;
 	for (pass = 0; pass < 2 && trimmed < excess; pass++) {
@@ -11009,9 +11018,7 @@ static void *statsupdate(void __maybe_unused *arg)
 			worker_instance_t *worker;
 			yyjson_mut_val *root;
 
-			/* Checked again with the lock held */
-			if (unlikely(HASH_COUNT(user->worker_hash) > USER_MAX_WORKERS))
-				trim_workers(sdata, user);
+			trim_workers(sdata, user);
 
 			tv_time(&now);
 
