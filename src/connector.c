@@ -1619,6 +1619,10 @@ static void client_event_processor(struct epoll_event *event)
 			if (unlikely(client->unparsed))
 				paused = pause_client(client);
 		} while (unlikely(!paused && client->unparsed));
+		/* Another thread can have it by now. A hang up is reported again
+		 * when it's rearmed, once all it sent has been parsed. */
+		if (unlikely(paused))
+			goto out;
 	}
 	if (unlikely(events & EPOLLERR)) {
 		socklen_t errlen = sizeof(int);
