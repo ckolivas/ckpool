@@ -10,6 +10,7 @@
 #include "config.h"
 
 #include <sys/epoll.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <ctype.h>
 #include <math.h>
@@ -5059,18 +5060,21 @@ static bool sv2_proxy_service(proxy_instance_t *proxi, connsock_t *cs)
 #endif /* HAVE_SV2 */
 
 /* Parse what upstream sent along with its reply to our authorise. It's already
- * been read from the socket, so there will be no event for it. */
-static void parse_buffered(proxy_instance_t *proxi, connsock_t *cs)
+ * been read from the socket, so there will be no event for it. Returns false if
+ * the connection has since failed or is to be reconnected. */
+static bool parse_buffered(proxy_instance_t *proxi, connsock_t *cs)
 {
 	float timeout = 0;
+	int ret = 0;
 
-	while (!proxi->reconnect && read_socket_line(cs, &timeout) > 0) {
+	while (!proxi->reconnect && (ret = read_socket_line(cs, &timeout)) > 0) {
 		timeout = 0;
 		if (!parse_method(proxi, cs->buf)) {
 			LOGNOTICE("Proxy %d:%d unhandled stratum message: %s",
 				  proxi->id, proxi->subid, cs->buf);
 		}
 	}
+	return !proxi->reconnect && ret >= 0;
 }
 
 static bool proxy_alive(proxy_instance_t *proxi, connsock_t *cs,
@@ -5179,14 +5183,11 @@ static bool proxy_alive(proxy_instance_t *proxi, connsock_t *cs,
 	parent->auth_status = STATUS_SUCCESS;
 	if (proxi == parent)
 		proxi->refusals = 0;
-	proxi->authorised = ret = true;
+	proxi->authorised = true;
 	parent->backoff = 0;
-	parse_buffered(proxi, cs);
-	/* Its socket is already shut down */
-	if (unlikely(proxi->reconnect)) {
-		ret = false;
+	ret = parse_buffered(proxi, cs);
+	if (unlikely(!ret))
 		goto out;
-	}
 	if (ckpool.mindiff > 1)
 		suggest_diff(cs, proxi);
 out:
@@ -5344,6 +5345,16 @@ static void reconnect_proxy(proxy_instance_t *proxi)
 
 	if (reconnect)
 		create_pthread(&pth, proxy_reconnect, proxi);
+}
+
+/* Whether there's anything to read from a proxy, or it has hung up, as another
+ * thread connecting it may have read what an event was for since. Reading it
+ * regardless would wait for more to be sent. Caller holds the cs semaphore. */
+static bool proxy_readable(const connsock_t *cs)
+{
+	struct pollfd pfd = {.fd = cs->fd, .events = POLLIN | POLLRDHUP};
+
+	return poll(&pfd, 1, 0) != 0;
 }
 
 /* For receiving messages from an upstream pool to pass downstream. Responsible
@@ -5558,6 +5569,10 @@ static void *proxy_recv(void *arg)
 			/* Serialise messages from here once we have a cs by
 			 * holding the semaphore. */
 			cksem_wait(&cs->sem);
+			if (unlikely(!subproxy->alive || !proxy_readable(cs))) {
+				cksem_post(&cs->sem);
+				continue;
+			}
 			/* Process any messages before checking for errors in
 			 * case a message is sent and then the socket
 			 * immediately closed.
@@ -5807,9 +5822,9 @@ static void *userproxy_recv(void __maybe_unused *arg)
 			break;
 		}
 		proxy = event.data.ptr;
-		/* Make sure we haven't popped this off before we've finished
-		 * subscribe/auth */
-		if (unlikely(!proxy->authorised))
+		/* Until it's alive another thread is connecting it, and reads
+		 * everything it's sent. */
+		if (unlikely(!proxy->alive))
 			continue;
 
 		now = time(NULL);
@@ -5828,11 +5843,14 @@ static void *userproxy_recv(void __maybe_unused *arg)
 
 		cs = &proxy->cs;
 
-#if 0
-		/* Is this needed at all? */
-		if (!proxy->alive)
+		/* Only held by a thread connecting it, which must not hold up
+		 * every other userproxy. */
+		if (unlikely(cksem_trywait(&cs->sem)))
 			continue;
-#endif
+		if (unlikely(!proxy->alive || !proxy_readable(cs))) {
+			cksem_post(&cs->sem);
+			continue;
+		}
 
 		if ((event.events & (EPOLLHUP | EPOLLERR | EPOLLRDHUP))) {
 			LOGNOTICE("Proxy %d:%d %s hangup in userproxy_recv", proxy->id,
@@ -5843,7 +5861,6 @@ static void *userproxy_recv(void __maybe_unused *arg)
 		if (likely(event.events & EPOLLIN)) {
 			timeout = 30;
 
-			cksem_wait(&cs->sem);
 			ret = read_socket_line(cs, &timeout);
 			/* If we are unable to read anything within 30
 			 * seconds at this point after EPOLLIN is set
@@ -5876,8 +5893,8 @@ static void *userproxy_recv(void __maybe_unused *arg)
 						  proxy->id, proxy->subid, cs->buf);
 				}
 			}
-			cksem_post(&cs->sem);
 		}
+		cksem_post(&cs->sem);
 
 		if (hup) {
 			disable_subproxy(gdata, proxy->parent, proxy);
