@@ -8370,6 +8370,13 @@ bool stratifier_sv2_submit_block_bin(const unsigned char *block, size_t block_le
 		__bin2hex(blockhash, swap, 32);
 	}
 
+	/* A solve arrives both as a share and as a PushSolution, which can also
+	 * be repeated */
+	if (solved_block(sdata, hash)) {
+		LOGNOTICE("SV2/JD block hash %s was already accepted", blockhash);
+		return true;
+	}
+
 	hex = ckalloc(block_len * 2 + 1);
 	__bin2hex(hex, block, block_len);
 	/* generator_submitblock expects hex block data via submit path */
