@@ -1746,6 +1746,8 @@ static proxy_instance_t *create_subproxy(gdata_t *gdata, proxy_instance_t *proxi
 	subproxy->pass = strdup(proxi->pass);
 	subproxy->parent = proxi;
 	subproxy->epfd = proxi->epfd;
+	/* Zero is a valid descriptor to close */
+	subproxy->cs.fd = -1;
 #ifdef HAVE_SV2
 	/* Subproxies connect to the same upstream URL — inherit SV2 status and
 	 * the already-verified authority key from the parent. */
@@ -5328,7 +5330,6 @@ static void *passthrough_recv(void *arg)
 	rename_proc("passrecv");
 	pthread_detach(pthread_self());
 
-	proxi->parent = proxi;
 	if (proxy_alive(proxi, cs, false))
 		LOGWARNING("Passthrough proxy %d:%s connection established", proxi->id, proxi->url);
 	alive = proxi->alive;
@@ -5844,11 +5845,22 @@ static void *userproxy_recv(void __maybe_unused *arg)
 	return NULL;
 }
 
-static void prepare_proxy(proxy_instance_t *proxi)
+/* Make a new proxy its own parent and first subproxy. For before it's added to
+ * the proxies, where other threads can find it. */
+static void init_parent_proxy(proxy_instance_t *proxi)
 {
+	rwlock_init(&proxi->fdlock);
+	cksem_init(&proxi->cs.sem);
+	cksem_post(&proxi->cs.sem);
+	/* Zero is a valid descriptor to close */
+	proxi->cs.fd = -1;
 	proxi->parent = proxi;
 	mutex_init(&proxi->proxy_lock);
 	add_subproxy(proxi, proxi);
+}
+
+static void prepare_proxy(proxy_instance_t *proxi)
+{
 	if (proxi->global) {
 		pthread_t pth;
 
@@ -5990,9 +6002,7 @@ static proxy_instance_t *__add_userproxy(gdata_t *gdata, const int id,
 	proxy->baseurl = strdup(url);
 	proxy->auth = auth;
 	proxy->pass = pass;
-	rwlock_init(&proxy->fdlock);
-	cksem_init(&proxy->cs.sem);
-	cksem_post(&proxy->cs.sem);
+	init_parent_proxy(proxy);
 	HASH_ADD_INT(gdata->proxies, id, proxy);
 	return proxy;
 }
@@ -6723,7 +6733,6 @@ static proxy_instance_t *__add_proxy(gdata_t *gdata, const int id)
 
 	gdata->proxies_generated++;
 	proxy = ckzalloc(sizeof(proxy_instance_t));
-	rwlock_init(&proxy->fdlock);
 	proxy->id = id;
 	proxy->url = strdup(ckpool.proxyurl[id]);
 	proxy->baseurl = strdup(proxy->url);
@@ -6751,10 +6760,9 @@ static proxy_instance_t *__add_proxy(gdata_t *gdata, const int id)
 			   "key — mining only, no job declaration to this pool", id, proxy->url);
 	}
 #endif
-	HASH_ADD_INT(gdata->proxies, id, proxy);
 	proxy->global = true;
-	cksem_init(&proxy->cs.sem);
-	cksem_post(&proxy->cs.sem);
+	init_parent_proxy(proxy);
+	HASH_ADD_INT(gdata->proxies, id, proxy);
 	return proxy;
 }
 
