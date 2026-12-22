@@ -4721,11 +4721,12 @@ static void stratum_add_yysend(sdata_t *sdata, yyjson_mut_doc *doc, const int64_
 	msg->client_id = client_id;
 	msg->recvq = reply_recvq;
 	msg->recvq_size = reply_size;
-	connector_recvq_add(msg->recvq, msg->recvq_size);
+	connector_recvq_add(reply_recvq, reply_size);
 	if (likely(ckmsgq_add(sdata->ssends, msg)))
 		return;
+	/* It has already freed msg, but not what's in it */
 	yyjson_mut_doc_free(doc);
-	free(msg);
+	connector_recvq_done(reply_recvq, reply_size);
 }
 
 static void drop_client(sdata_t *sdata, const int64_t id)
@@ -10426,6 +10427,7 @@ void _stratifier_add_yyrecv(yyjson_mut_doc *doc, recvq_t *recvq, const int64_t s
 
 	if (unlikely(!doc)) {
 		LOGWARNING("_stratifier_add_yyrecv received NULL doc from %s %s:%d", file, func, line);
+		connector_recvq_done(recvq, size);
 		return;
 	}
 	sdata = ckpool.sdata;
@@ -10443,7 +10445,7 @@ static void ssend_process(smsg_t *msg)
 
 	if (unlikely(!doc)) {
 		LOGERR("Sent null json msg to stratum_sender");
-		free(msg);
+		free_smsg(msg);
 		return;
 	}
 
