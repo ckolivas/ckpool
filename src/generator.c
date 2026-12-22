@@ -1712,7 +1712,7 @@ have_key:
 }
 #endif
 
-static void __clear_retired_proxies(gdata_t *gdata);
+static void clear_retired_proxies(gdata_t *gdata);
 
 /* Creates a duplicate instance or proxi to be used as a subproxy, ignoring
  * fields we don't use in the subproxy. */
@@ -1721,8 +1721,8 @@ static proxy_instance_t *create_subproxy(gdata_t *gdata, proxy_instance_t *proxi
 {
 	proxy_instance_t *subproxy;
 
+	clear_retired_proxies(gdata);
 	mutex_lock(&gdata->lock);
-	__clear_retired_proxies(gdata);
 	if (gdata->dead_proxies) {
 		/* Recycle an old proxy instance if one exists */
 		subproxy = gdata->dead_proxies;
@@ -1808,22 +1808,34 @@ static proxy_instance_t *__subproxy_by_id(proxy_instance_t *proxy, const int sub
 	return subproxy;
 }
 
-/* Caller holds gdata->lock. Clear proxies retired long enough ago that no
- * thread still has them, and put them on the dead list to reuse. */
-static void __clear_retired_proxies(gdata_t *gdata)
+/* Clear proxies retired long enough ago that no thread still has them, and put
+ * them on the dead list to reuse. */
+static void clear_retired_proxies(gdata_t *gdata)
 {
-	proxy_instance_t *proxy, *tmp;
+	proxy_instance_t *proxy, *tmp, *cleared = NULL;
 	time_t now = time(NULL);
 
+	mutex_lock(&gdata->lock);
 	DL_FOREACH_SAFE(gdata->retiring_proxies, proxy, tmp) {
+		if (proxy->users || now - proxy->retired < PROXY_RETIRE_SECS)
+			continue;
+		DL_DELETE(gdata->retiring_proxies, proxy);
+		DL_APPEND(cleared, proxy);
+	}
+	mutex_unlock(&gdata->lock);
+
+	/* Not under gdata->lock, as releasing the templates of SV2 state can
+	 * wait on the mining IPC. */
+	DL_FOREACH_SAFE(cleared, proxy, tmp) {
 #ifdef HAVE_SV2
 		struct sv2_proxy *sv2p = proxy->sv2p;
 #endif
 		int connection = proxy->connection;
 
-		if (proxy->users || now - proxy->retired < PROXY_RETIRE_SECS)
-			continue;
-		DL_DELETE(gdata->retiring_proxies, proxy);
+		DL_DELETE(cleared, proxy);
+#ifdef HAVE_SV2
+		sv2_proxy_reset(proxy);
+#endif
 		dealloc(proxy->enonce1);
 		dealloc(proxy->url);
 		dealloc(proxy->baseurl);
@@ -1843,30 +1855,33 @@ static void __clear_retired_proxies(gdata_t *gdata)
 		/* Kept for the life of the instance, see sv2_proxy_reset() */
 		proxy->sv2p = sv2p;
 #endif
+		mutex_lock(&gdata->lock);
 		DL_APPEND(gdata->dead_proxies, proxy);
+		mutex_unlock(&gdata->lock);
 	}
 }
 
 /* Retire a disabled proxy, to be recycled once no thread can still have it.
  * Senders, share submission and stats reach proxies without a reference, so
- * clearing it at once could have them read freed fields or a reused proxy. */
+ * clearing it at once could have them read freed fields or a reused proxy. That
+ * includes its SV2 state, which the thread receiving from or connecting it can
+ * be in the middle of using. */
 static void store_proxy(gdata_t *gdata, proxy_instance_t *proxy)
 {
 	LOGINFO("Retiring proxy %d:%d", proxy->id, proxy->subid);
 
 #ifdef HAVE_SV2
-	/* Its SV2 state is used under its own send_lock, so goes now. Not
-	 * under gdata->lock, as releasing its templates can wait on the
-	 * mining IPC. */
-	sv2_proxy_reset(proxy);
+	/* The JD client must not declare on the tip of a pool that's gone */
+	if (proxy->sv2p && !proxy->subid)
+		sv2_jdc_pool_tip_clear(proxy->id);
 #endif
 	mutex_lock(&gdata->lock);
 	/* Drop any half-sent reference so send_json_msgq cannot UAF. */
 	proxy->sending = NULL;
 	proxy->retired = time(NULL);
 	DL_APPEND(gdata->retiring_proxies, proxy);
-	__clear_retired_proxies(gdata);
 	mutex_unlock(&gdata->lock);
+	clear_retired_proxies(gdata);
 }
 
 /* The difference between a dead proxy and a deleted one is the parent proxy entry
@@ -5478,6 +5493,9 @@ static void *proxy_recv(void *arg)
 
 		/* Age old notifications older than 10 mins old */
 		age_notifies(gdata, now);
+
+		/* And with what proxies removed since hold */
+		clear_retired_proxies(gdata);
 
 		/* Similary with shares older than 2 mins without response */
 		mutex_lock(&gdata->share_lock);
