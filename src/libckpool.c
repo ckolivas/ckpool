@@ -1061,24 +1061,40 @@ int wait_read_select(int sockd, float timeout)
 	return ret;
 }
 
+/* Wait for any of events, or for sockd to fail, until timeout seconds after
+ * start, which is of the monotonic clock as the wall clock can be stepped.
+ * Returns false if it timed out or can't be waited on. */
+static bool wait_poll(int sockd, short events, const ts_t *start, int timeout)
+{
+	struct pollfd pfd = {.fd = sockd, .events = events};
+	int64_t left;
+	ts_t now;
+	int ret;
+
+	do {
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		left = timeout * 1000ll - ((now.tv_sec - start->tv_sec) * 1000ll +
+					   (now.tv_nsec - start->tv_nsec) / 1000000);
+		if (left <= 0)
+			return false;
+		ret = poll(&pfd, 1, left);
+	} while (ret < 0 && errno == EINTR);
+
+	return ret > 0 && !(pfd.revents & POLLNVAL);
+}
+
 /* Read exactly len bytes, giving up after timeout seconds in all, however
  * slowly they trickle in. Returns len, or -1 on failure or timeout. */
 int read_length_timeout(int sockd, void *buf, int len, int timeout)
 {
-	ts_t start, now;
 	int ret, ofs = 0;
+	ts_t start;
 
 	if (unlikely(len < 1 || sockd < 0))
 		return -1;
-	/* Not the wall clock, which can be stepped */
 	clock_gettime(CLOCK_MONOTONIC, &start);
 	while (ofs < len) {
-		double left;
-
-		clock_gettime(CLOCK_MONOTONIC, &now);
-		left = timeout - ((double)(now.tv_sec - start.tv_sec) +
-				  (now.tv_nsec - start.tv_nsec) / 1e9);
-		if (left <= 0 || wait_read_select(sockd, left) < 1)
+		if (!wait_poll(sockd, POLLIN, &start, timeout))
 			return -1;
 		ret = recv(sockd, buf + ofs, len - ofs, MSG_DONTWAIT);
 		if (ret == 0 || (ret < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
@@ -1091,22 +1107,18 @@ int read_length_timeout(int sockd, void *buf, int len, int timeout)
 }
 
 /* As read_length_timeout but for writing, returning len only if all of it was
- * written within timeout seconds. */
+ * written within timeout seconds. The other end no longer sending isn't waited
+ * for, as it can go on reading. */
 int write_length_timeout(int sockd, const void *buf, int len, int timeout)
 {
-	ts_t start, now;
 	int ret, ofs = 0;
+	ts_t start;
 
 	if (unlikely(len < 1 || sockd < 0))
 		return -1;
 	clock_gettime(CLOCK_MONOTONIC, &start);
 	while (ofs < len) {
-		double left;
-
-		clock_gettime(CLOCK_MONOTONIC, &now);
-		left = timeout - ((double)(now.tv_sec - start.tv_sec) +
-				  (now.tv_nsec - start.tv_nsec) / 1e9);
-		if (left <= 0 || wait_write_select(sockd, left) < 1)
+		if (!wait_poll(sockd, POLLOUT, &start, timeout))
 			return -1;
 		ret = send(sockd, buf + ofs, len - ofs, MSG_DONTWAIT | MSG_NOSIGNAL);
 		if (ret < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
