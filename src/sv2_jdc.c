@@ -79,6 +79,7 @@ static struct sv2_jdc_template *jdc_current;
 static struct sv2_jdc_template *jdc_previous;
 static uint64_t jdc_template_id;
 static bool jdc_build_queued;
+static bool jdc_build_failed;	/* The last build made no template */
 static time_t jdc_last_build;
 /*
  * Tips we have built a template on, under jdc_lock. The generator classifies the
@@ -669,6 +670,9 @@ static void jdc_template_process(struct jdc_build *msg)
 	mutex_unlock(&jdc_lock);
 
 	t = template_build();
+	mutex_lock(&jdc_lock);
+	jdc_build_failed = !t;
+	mutex_unlock(&jdc_lock);
 	if (!t) {
 		LOGNOTICE("JDC template generation failed (%s)",
 			  msg->tip_change ? "tip change" : "refresh");
@@ -691,6 +695,13 @@ out:
 	dealloc(msg);
 }
 
+/* Whether the last build was started within secs, and not after now, as the clock
+ * can be stepped back. Caller holds jdc_lock. */
+static bool jdc_built_within(time_t now, int secs)
+{
+	return now >= jdc_last_build && now - jdc_last_build < secs;
+}
+
 /*
  * Queue a build. A tip change always goes; a fee-bump refresh is dropped when
  * one is already queued or the interval has not elapsed, so a slow (or failing)
@@ -709,7 +720,7 @@ static void queue_build(bool tip_change)
 	ensure_lock();
 	mutex_lock(&jdc_lock);
 	skip = !tip_change && (jdc_build_queued ||
-			       now - jdc_last_build < SV2_JDC_REFRESH_SECS);
+			       jdc_built_within(now, SV2_JDC_REFRESH_SECS));
 	if (!skip) {
 		jdc_build_queued = true;
 		jdc_last_build = now;
@@ -1937,7 +1948,7 @@ static void sess_handle_frame(const uint8_t *frame, size_t flen)
 		 * built will do, so how often the JDS replaces tokens doesn't
 		 * decide how often we build. */
 		mutex_lock(&jdc_lock);
-		fresh = time(NULL) - jdc_last_build < SV2_JDC_FRESH_SECS;
+		fresh = !jdc_build_failed && jdc_built_within(time(NULL), SV2_JDC_FRESH_SECS);
 		mutex_unlock(&jdc_lock);
 		if (fresh)
 			queue_declare();
