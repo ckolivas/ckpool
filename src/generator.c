@@ -5313,25 +5313,37 @@ static void *proxy_reconnect(void *arg)
 {
 	proxy_instance_t *proxy = (proxy_instance_t *)arg;
 	connsock_t *cs = &proxy->cs;
+	gdata_t *gdata = ckpool.gdata;
 
 	pthread_detach(pthread_self());
 	if (proxy->parent->backoff)
 		sleep(proxy->parent->backoff);
 	proxy_alive(proxy, cs, true);
+	mutex_lock(&gdata->lock);
 	proxy->reconnecting = false;
-	release_proxy(ckpool.gdata, proxy);
+	mutex_unlock(&gdata->lock);
+	release_proxy(gdata, proxy);
 	return NULL;
 }
 
-/* For reconnecting the parent proxy instance async */
+/* For reconnecting the parent proxy instance async. One that's disabled is
+ * reconnected when it's enabled. */
 static void reconnect_proxy(proxy_instance_t *proxi)
 {
+	gdata_t *gdata = ckpool.gdata;
+	bool reconnect = false;
 	pthread_t pth;
 
-	if (proxi->reconnecting || unlikely(!hold_proxy(ckpool.gdata, proxi)))
-		return;
-	proxi->reconnecting = true;
-	create_pthread(&pth, proxy_reconnect, proxi);
+	mutex_lock(&gdata->lock);
+	if (!proxi->reconnecting && !proxi->disabled && !proxi->deleted) {
+		proxi->reconnecting = reconnect = true;
+		/* Released by the thread */
+		proxi->users++;
+	}
+	mutex_unlock(&gdata->lock);
+
+	if (reconnect)
+		create_pthread(&pth, proxy_reconnect, proxi);
 }
 
 /* For receiving messages from an upstream pool to pass downstream. Responsible
@@ -5699,6 +5711,7 @@ static void userproxy_connect(int *idp)
 {
 	gdata_t *gdata = ckpool.gdata;
 	proxy_instance_t *proxy;
+	time_t next_try;
 
 	mutex_lock(&gdata->lock);
 	HASH_FIND_INT(gdata->proxies, idp, proxy);
@@ -5715,17 +5728,20 @@ static void userproxy_connect(int *idp)
 		goto out;
 	}
 	if (proxy_alive(proxy, &proxy->cs, true))
-		proxy->next_try = 0;
+		next_try = 0;
 	else if (proxy->automatic && !proxy->authorised && proxy->refusals >= USERPROXY_REFUSALS) {
 		LOGNOTICE("Removing proxy %d of user %s not authorised upstream",
 			  proxy->id, proxy->auth);
 		delete_proxy(gdata, proxy);
 		goto out;
 	} else {
-		proxy->next_try = time(NULL) + (proxy->refusals ? USERPROXY_REFUSED_SECS :
-						MAX(proxy->backoff, 5));
+		next_try = time(NULL) + (proxy->refusals ? USERPROXY_REFUSED_SECS :
+					 MAX(proxy->backoff, 5));
 	}
+	mutex_lock(&gdata->lock);
+	proxy->next_try = next_try;
 	proxy->reconnecting = false;
+	mutex_unlock(&gdata->lock);
 out:
 	release_proxy(gdata, proxy);
 }
@@ -6221,8 +6237,11 @@ static void parse_ableproxy(gdata_t *gdata, const int sockd, const char *buf, bo
 		disable_subproxy(gdata, proxy, proxy);
 	} else if (proxy->global)
 		reconnect_proxy(proxy);
-	else
+	else {
+		mutex_lock(&gdata->lock);
 		proxy->next_try = 0;
+		mutex_unlock(&gdata->lock);
+	}
 out:
 	if (val)
 		yyjson_doc_free(val);
