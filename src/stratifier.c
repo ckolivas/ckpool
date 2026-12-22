@@ -2850,8 +2850,11 @@ static void __disconnect_session(sdata_t *sdata, const stratum_instance_t *clien
 	session->userid = client->user_id;
 	session->added = now_t;
 	strcpy(session->address, client->address);
+	/* Others may still hold the client and be changing its diff */
+	mutex_lock(&sdata->diff_lock);
 	memcpy(session->diff_changes, client->diff_changes, sizeof(session->diff_changes));
 	session->diff_changed = client->diff_changed;
+	mutex_unlock(&sdata->diff_lock);
 	HASH_ADD_INT(sdata->disconnected_sessions, session_id, session);
 	DL_APPEND(sdata->session_list, session);
 	sdata->stats.disconnected++;
