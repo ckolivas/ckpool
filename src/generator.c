@@ -5354,9 +5354,17 @@ static void *passthrough_recv(void *arg)
 		int ret;
 
 		while (!proxy_alive(proxi, cs, true)) {
-			/* What's queued for its sender keeps hold of it */
-			if (proxi->deleted)
+			/* What's queued for its sender keeps hold of it, so it's
+			 * never cleared, which would close its socket. */
+			if (proxi->deleted) {
+				LOGNOTICE("Passthrough %d:%s deleted", proxi->id, proxi->url);
+				cksem_wait(&cs->sem);
+				close_proxy_fd(proxi, cs);
+				cksem_post(&cs->sem);
+				/* It may have been the one in use */
+				reconnect_generator();
 				return NULL;
+			}
 			alive = false;
 			sleep(5);
 		}
