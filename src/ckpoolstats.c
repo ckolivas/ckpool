@@ -95,6 +95,15 @@ sps_t allsps;
 /* A pool.status this many seconds old means its pool is no longer running. */
 #define POOL_STALE 300
 
+/* User files are written before pool.status, and by runs that can overlap the
+ * one noticing a solved block, so what we write for this many seconds after
+ * that may still have best shares from before the block. */
+#define BLOCK_SETTLE 300
+
+/* The pools write their user files in place, so one modified this many seconds
+ * ago that can't be parsed was probably only partly written. */
+#define USER_WRITING 10
+
 typedef struct {
 	UT_hash_handle hh;
 
@@ -129,6 +138,9 @@ const char *statefile = "ckpoolstats.state";
  * block is solved. */
 const char *summaryfile = "ckpoolstats-summary.log";
 int64_t lastsummary;
+/* When we last noticed a solved block, or began keeping track of them, zero if
+ * not known. */
+int64_t lastblocktime;
 
 /* Current time, sampled once at startup as the reference for expiry. */
 static int64_t now_t;
@@ -139,8 +151,11 @@ bool firstrun = true;
 typedef struct {
 	UT_hash_handle hh;
 
-	char workername[128];
-	yyjson_mut_val *json;
+	char *workername;
+	yyjson_mut_val *json;	/* NULL if only seen in expired entries */
+	/* The best found in entries that aren't collated */
+	int64_t bestever;
+	double bestshare;
 } worker_t;
 
 typedef struct {
@@ -152,6 +167,9 @@ typedef struct {
 	yyjson_mut_doc *doc;
 	yyjson_mut_val *json;
 	worker_t *workers;
+	/* As for worker_t */
+	int64_t bestever;
+	double bestshare;
 } user_t;
 
 user_t *users;
@@ -319,6 +337,7 @@ static void read_state(void)
 	json_get_int64(&total_rejected, root, "rejected");
 	json_get_double(&networkdiff, root, "networkdiff");
 	json_get_int64(&lastsummary, root, "lastsummary");
+	json_get_int64(&lastblocktime, root, "lastblocktime");
 	log("Loaded state accepted %"PRId64" rejected %"PRId64" networkdiff %.1f",
 	    total_accepted, total_rejected, networkdiff);
 
@@ -352,6 +371,18 @@ out:
 	yyjson_mut_doc_free(doc);
 }
 
+/* Read only the time of the last block, for when parsing workers, which leaves
+ * the rest of the state alone. */
+static void read_lastblocktime(void)
+{
+	yyjson_mut_doc *doc = read_json_file(statefile);
+
+	if (!doc)
+		return;
+	json_get_int64(&lastblocktime, yyjson_mut_doc_get_root(doc), "lastblocktime");
+	yyjson_mut_doc_free(doc);
+}
+
 /* Write the state out via a temporary file and rename so an interrupted run
  * can never leave a truncated state behind. */
 static void write_state(void)
@@ -363,13 +394,14 @@ static void write_state(void)
 	tv_t now;
 
 	tv_time(&now);
-	doc = yyjson_mut_pack("{si,sI,sI,sI,sf,sI}",
+	doc = yyjson_mut_pack("{si,sI,sI,sI,sf,sI,sI}",
 		     "version", STATE_VERSION,
 		  "lastupdate", (int64_t)now.tv_sec,
 		    "accepted", total_accepted,
 		    "rejected", total_rejected,
 		 "networkdiff", networkdiff,
-		 "lastsummary", lastsummary);
+		 "lastsummary", lastsummary,
+	       "lastblocktime", lastblocktime);
 	if (unlikely(!doc))
 		fail("Failed to create state document");
 	root = yyjson_mut_doc_get_root(doc);
@@ -669,14 +701,20 @@ static void add_hashrates(yyjson_mut_doc *doc, yyjson_mut_val *sval, yyjson_mut_
 	yyjson_mut_obj_put(sval, yyjson_mut_strcpy(doc, key), yyjson_mut_strcpy(doc, suffix));
 }
 
-static void set_maxint(yyjson_mut_doc *doc, yyjson_mut_val *sval, yyjson_mut_val *val, const char *key)
+static void raise_int(yyjson_mut_doc *doc, yyjson_mut_val *sval, const int64_t newval64, const char *key)
 {
-	int64_t val64, newval64;
+	int64_t val64;
 
 	json_get_int64(&val64, sval, key);
-	json_get_int64(&newval64, val, key);
 	if (newval64 > val64)
 		yyjson_mut_obj_put(sval, yyjson_mut_strcpy(doc, key), yyjson_mut_int(doc, newval64));
+}
+
+static void set_maxint(yyjson_mut_doc *doc, yyjson_mut_val *sval, yyjson_mut_val *val, const char *key)
+{
+	int64_t newval64;
+
+	raise_int(doc, sval, json_get_int64(&newval64, val, key), key);
 }
 
 static void set_minint(yyjson_mut_doc *doc, yyjson_mut_val *sval, yyjson_mut_val *val, const char *key)
@@ -698,14 +736,20 @@ static void add_int(yyjson_mut_doc *doc, yyjson_mut_val *sval, yyjson_mut_val *v
 	yyjson_mut_obj_put(sval, yyjson_mut_strcpy(doc, key), yyjson_mut_int(doc, val64));
 }
 
-static void set_maxdouble(yyjson_mut_doc *doc, yyjson_mut_val *sval, yyjson_mut_val *val, const char *key)
+static void raise_double(yyjson_mut_doc *doc, yyjson_mut_val *sval, const double newdval, const char *key)
 {
-	double dval, newdval;
+	double dval;
 
 	json_get_double(&dval, sval, key);
-	json_get_double(&newdval, val, key);
 	if (newdval > dval)
 		yyjson_mut_obj_put(sval, yyjson_mut_strcpy(doc, key), yyjson_mut_real(doc, newdval));
+}
+
+static void set_maxdouble(yyjson_mut_doc *doc, yyjson_mut_val *sval, yyjson_mut_val *val, const char *key)
+{
+	double newdval;
+
+	raise_double(doc, sval, json_get_double(&newdval, val, key), key);
 }
 
 static const char *hashrate_keys[] = {
@@ -744,6 +788,21 @@ user_t *get_user(const char *username, bool *new)
 		*new = true;
 	}
 	return user;
+}
+
+/* Find a user's worker, adding it without any json if it's new */
+static worker_t *get_worker(user_t *user, const char *workername)
+{
+	worker_t *worker = NULL;
+
+	HASH_FIND_STR(user->workers, workername, worker);
+	if (!worker) {
+		worker = ckzalloc(sizeof(worker_t));
+		worker->workername = strdup(workername);
+		HASH_ADD_KEYPTR(hh, user->workers, worker->workername,
+				strlen(worker->workername), worker);
+	}
+	return worker;
 }
 
 /* Workers whose last share is older than WORKER_EXPIRY have had their stats
@@ -786,11 +845,114 @@ static void freeze_user(yyjson_mut_doc *doc, yyjson_mut_val *val)
 		zero_hashrates(doc, w);
 }
 
+/* An expired worker isn't collated but the best share it ever found still
+ * stands, and is shown if it's now mining on another pool. */
+static void keep_bestever(user_t *user, const char *workername, yyjson_mut_val *wval)
+{
+	worker_t *worker = get_worker(user, workername);
+	int64_t bestever;
+
+	json_get_int64(&bestever, wval, "bestever");
+	if (bestever > worker->bestever)
+		worker->bestever = bestever;
+	if (bestever > user->bestever)
+		user->bestever = bestever;
+}
+
+/* Keep the best shares we last wrote for a user and those of its workers still
+ * being collated, as the pool they were found on may since have dropped them.
+ * bestshare only counts from the last block so is only kept if what we last
+ * wrote is known to be from after it. */
+static void keep_last_bests(user_t *user, const char *path)
+{
+	yyjson_val *root, *w;
+	size_t index, max;
+	struct stat fdbuf;
+	yyjson_doc *doc;
+	bool sameblock;
+
+	if (stat(path, &fdbuf))
+		return;
+	doc = yyjson_read_file(path, 0, NULL, NULL);
+	if (unlikely(!doc)) {
+		logerr("Unable to parse %s, replacing it", path);
+		return;
+	}
+	sameblock = lastblocktime && fdbuf.st_mtime - lastblocktime > BLOCK_SETTLE;
+
+	root = yyjson_doc_get_root(doc);
+	user->bestever = MAX(user->bestever, yyjson_get_sint(yyjson_obj_get(root, "bestever")));
+	if (sameblock)
+		user->bestshare = yyjson_get_num(yyjson_obj_get(root, "bestshare"));
+
+	yyjson_arr_foreach(yyjson_obj_get(root, "worker"), index, max, w) {
+		const char *workername = yyjson_get_str(yyjson_obj_get(w, "workername"));
+		worker_t *worker = NULL;
+
+		if (!workername)
+			continue;
+		HASH_FIND_STR(user->workers, workername, worker);
+		if (!worker)
+			continue;
+		worker->bestever = MAX(worker->bestever, yyjson_get_sint(yyjson_obj_get(w, "bestever")));
+		if (sameblock)
+			worker->bestshare = yyjson_get_num(yyjson_obj_get(w, "bestshare"));
+	}
+	yyjson_doc_free(doc);
+}
+
+/* Raise the best shares collated to any we've kept */
+static void apply_bests(user_t *user)
+{
+	worker_t *worker, *tmp;
+
+	raise_int(user->doc, user->json, user->bestever, "bestever");
+	raise_double(user->doc, user->json, user->bestshare, "bestshare");
+	HASH_ITER(hh, user->workers, worker, tmp) {
+		if (!worker->json)
+			continue;
+		raise_int(user->doc, worker->json, worker->bestever, "bestever");
+		raise_double(user->doc, worker->json, worker->bestshare, "bestshare");
+	}
+}
+
+/* Write a user's file via a temporary file and rename so it's never seen partly
+ * written, nor lost along with the best shares in it if we're interrupted. */
+static void write_user(user_t *user)
+{
+	char *path, *tmpfile;
+
+	ASPRINTF(&path, "users/%s", user->username);
+	ASPRINTF(&tmpfile, "users/.%s.tmp", user->username);
+	keep_last_bests(user, path);
+	apply_bests(user);
+	if (!yyjson_mut_write_file(tmpfile, user->doc, YYJSON_WRITE_PRETTY_TWO_SPACES, NULL, NULL) ||
+	    rename(tmpfile, path)) {
+		unlink(tmpfile);
+		fail("Failed to write user %s", user->username);
+	}
+	free(tmpfile);
+	free(path);
+}
+
+/* Read a user file from a pool, trying again if it was being written, as the
+ * workers in it would otherwise be missing from this run. */
+static yyjson_mut_doc *read_user_file(const char *path, const time_t mtime)
+{
+	yyjson_mut_doc *doc = read_json_file(path);
+
+	if (unlikely(!doc && time(NULL) - mtime < USER_WRITING)) {
+		cksleep_ms(10);
+		doc = read_json_file(path);
+	}
+	return doc;
+}
+
 static void init_worker_hash(user_t *user)
 {
 	yyjson_mut_val *warray = yyjson_mut_obj_get(user->json, "worker");
-	worker_t *worker = NULL;
 	yyjson_mut_val *w;
+	worker_t *worker;
 	size_t index = 0;
 
 	if (!warray || !yyjson_mut_is_arr(warray))
@@ -806,25 +968,23 @@ static void init_worker_hash(user_t *user)
 		const char *workername;
 
 		w = yyjson_mut_arr_get(warray, index);
+		wn_val = yyjson_mut_obj_get(w, "workername");
+		workername = yyjson_mut_get_str(wn_val);
 		if (worker_expired(w)) {
+			if (workername)
+				keep_bestever(user, workername, w);
 			yyjson_mut_arr_remove(warray, index);
 			continue;
 		}
 		combine_hashrates(user->doc, user->json, w);
-		wn_val = yyjson_mut_obj_get(w, "workername");
-		workername = yyjson_mut_get_str(wn_val);
 		if (!workername) {
 			index++;
 			continue;
 		}
 
-		HASH_FIND_STR(user->workers, workername, worker);
-		if (!worker) {
-			worker = ckzalloc(sizeof(worker_t));
-			strncpy(worker->workername, workername, 127);
-			HASH_ADD_STR(user->workers, workername, worker);
+		worker = get_worker(user, workername);
+		if (!worker->json)
 			worker->json = w;   /* points to existing object inside the array */
-		}
 		index++;
 	}
 }
@@ -833,8 +993,8 @@ void append_workers(user_t *user, yyjson_mut_val *sval)
 {
 	yyjson_mut_val *newvals = yyjson_mut_obj_get(sval, "worker");
 	yyjson_mut_val *vals = yyjson_mut_obj_get(user->json, "worker");
-	worker_t *worker = NULL;
 	yyjson_mut_val *val;
+	worker_t *worker;
 	size_t index, max;
 
 	if (!vals) {
@@ -851,18 +1011,16 @@ void append_workers(user_t *user, yyjson_mut_val *sval)
 			continue;
 		if (worker_expired(val)) {
 			LOGDEBUG("Skipping inactive worker %s", workername);
+			keep_bestever(user, workername, val);
 			continue;
 		}
 		combine_hashrates(user->doc, user->json, val);
-		HASH_FIND_STR(user->workers, workername, worker);
-		if (!worker) {
+		worker = get_worker(user, workername);
+		if (!worker->json) {
 			/* Copy the worker into this user's document so it
 			 * survives freeing of the source document. */
 			yyjson_mut_val *copy = yyjson_mut_val_mut_copy(user->doc, val);
 
-			worker = ckzalloc(sizeof(worker_t));
-			strncpy(worker->workername, workername, 127);
-			HASH_ADD_STR(user->workers, workername, worker);
 			worker->json = copy;
 			yyjson_mut_arr_add_val(vals, copy);
 		} else {
@@ -905,9 +1063,6 @@ int main(int argc, char __maybe_unused **argv)
 	if (!dirs || !yyjson_mut_is_arr(dirs))
 		fail("dirs array not found");
 
-	if (parse_workers)
-		goto workers_only;
-
 	/* umask takes the permission bits to remove so mask off only write
 	 * for other, creating our files 0664. */
 	umask(S_IWOTH);
@@ -915,6 +1070,10 @@ int main(int argc, char __maybe_unused **argv)
 	sval = yyjson_mut_obj_get(conf, "statefile");
 	if (sval && yyjson_mut_is_str(sval))
 		statefile = yyjson_mut_get_str(sval);
+
+	if (parse_workers)
+		goto workers_only;
+
 	sval = yyjson_mut_obj_get(conf, "summaryfile");
 	if (sval && yyjson_mut_is_str(sval))
 		summaryfile = yyjson_mut_get_str(sval);
@@ -953,6 +1112,10 @@ int main(int argc, char __maybe_unused **argv)
 		write_summary("hourly");
 		lastsummary = now_t;
 	}
+	/* Without a record of any block, one may have been solved just before
+	 * now for all we know. */
+	if (blocksolved || !lastblocktime)
+		lastblocktime = now_t;
 	write_state();
 
 	/* Write pool.status for allstats */
@@ -1031,6 +1194,8 @@ int main(int argc, char __maybe_unused **argv)
 	goto out;
 
 workers_only:
+	read_lastblocktime();
+
 	yyjson_mut_arr_foreach(dirs, index, max, val) {
 		struct dirent *dir;
 		struct stat fdbuf;
@@ -1058,13 +1223,18 @@ workers_only:
 			bool new = false, frozen;
 
 			username = basename(dir->d_name);
-			if (!strcmp(username, "/") || !strcmp(username, ".") || !strcmp(username, ".."))
+			/* No username starts with a dot but our own temporary
+			 * files do, should this be what we wrote elsewhere */
+			if (!strcmp(username, "/") || username[0] == '.')
 				continue;
 
 			ASPRINTF(&s, "%s/users/%s", sdir, username);
-			frozen = poolupdate && !stat(s, &fdbuf) &&
-				 poolupdate - fdbuf.st_mtime > USER_FROZEN;
-			fdoc = read_json_file(s);
+			if (stat(s, &fdbuf)) {
+				free(s);
+				continue;
+			}
+			frozen = poolupdate && poolupdate - fdbuf.st_mtime > USER_FROZEN;
+			fdoc = read_user_file(s, fdbuf.st_mtime);
 			free(s);
 			if (!fdoc) /* Invalid or not user file */
 				continue;
@@ -1092,12 +1262,8 @@ workers_only:
 	if (mkdir("users", 0750) && errno != EEXIST)
 		fail("Failed to create users directory");
 
-	for (user = users; user != NULL; user = user->hh.next) {
-		ASPRINTF(&s, "users/%s", user->username);
-		if (!yyjson_mut_write_file(s, user->doc, YYJSON_WRITE_PRETTY_TWO_SPACES, NULL, NULL))
-			fail("Failed to write user %s", user->username);
-		free(s);
-	}
+	for (user = users; user != NULL; user = user->hh.next)
+		write_user(user);
 out:
 	yyjson_mut_doc_free(confdoc);
 
